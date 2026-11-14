@@ -7,7 +7,7 @@
 //! protocol bodies in a common [`DecodedEvent`] envelope, and writes JSONL or
 //! Redis pub/sub output.
 
-use crate::iq_pipeline::{collect_iq_frames, IqPipeline};
+use crate::iq_pipeline::{collect_iq_frames, EventClock, IqPipeline};
 use crate::source::Source;
 use crate::util::{bytes_to_hex, expanduser, RedisPublisher};
 use acars::decode::acars::{parse_acars_frame, MessageDirection};
@@ -22,7 +22,6 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::time::SystemTime;
 
 use crate::event::{
     Aircraft, Bearer, DecodedEvent, ProtocolMessage, ReceiverMetadata, SourceClass, SourceMetadata,
@@ -42,7 +41,7 @@ pub(crate) struct Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OutputConfig {
-    /// JSONL output path. Use "-" or omit for stdout.
+    /// JSONL append path. Use "-" or omit for stdout.
     #[serde(default)]
     pub jsonl: Option<String>,
     /// Redis URL for pub/sub output.
@@ -279,7 +278,7 @@ impl OutputSink {
     pub(crate) async fn new(config: &OutputConfig) -> anyhow::Result<Self> {
         let writer = match config.jsonl.as_deref().unwrap_or("-") {
             "-" => None,
-            path => Some(BufWriter::new(File::create(expanduser(path))?)),
+            path => Some(crate::util::append_jsonl(path)?),
         };
         let redis = if let Some(url) = config.redis_url.as_deref() {
             Some(RedisPublisher::connect(url, config.redis_retry_interval.unwrap_or(5)).await?)
@@ -290,16 +289,18 @@ impl OutputSink {
     }
 
     pub(crate) async fn emit(&mut self, event: DecodedEvent) -> anyhow::Result<()> {
-        let line = serde_json::to_string(&event)?;
+        let line = datalink::wire::to_json(&event, None)?;
         if let Some(writer) = self.writer.as_mut() {
             writeln!(writer, "{line}")?;
-        } else {
-            println!("{line}");
+            writer.flush()?;
         }
         if let Some(redis) = self.redis.as_mut() {
             redis
                 .publish(crate::util::redis_topic_for_record(&event.message), &line)
                 .await;
+        }
+        if self.writer.is_none() {
+            println!("{line}");
         }
         Ok(())
     }
@@ -485,15 +486,28 @@ async fn run_live_iq_source(
     );
 
     let mut stream = crate::vdl2::open_source(&runtime_source).await?;
-    let run_start = SystemTime::now();
-    while let Some(chunk_result) = stream.next().await {
-        let chunk = chunk_result?;
-        for receiver in &mut receivers {
-            for event in receiver.process_chunk(&chunk, run_start, source_meta)? {
-                output.emit(event).await?;
+    let run_start = EventClock::System;
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
+    let result: anyhow::Result<()> = async {
+        while let Some(chunk_result) = tokio::select! {
+            biased;
+            signal = &mut shutdown => { signal?; None },
+            chunk = stream.next() => chunk,
+        } {
+            let chunk = chunk_result?;
+            for receiver in &mut receivers {
+                for event in receiver.process_chunk(&chunk, run_start, source_meta)? {
+                    output.emit(event).await?;
+                }
             }
         }
+        Ok(())
     }
+    .await;
+    let stop = stream.stop().await;
+    result?;
+    stop?;
     Ok(())
 }
 
@@ -572,7 +586,7 @@ impl LiveReceiver {
     fn process_chunk(
         &mut self,
         chunk: &[rustfft::num_complex::Complex<f32>],
-        run_start: SystemTime,
+        run_start: EventClock,
         source_meta: &SourceMetadata,
     ) -> anyhow::Result<Vec<DecodedEvent>> {
         match self {
@@ -617,6 +631,8 @@ impl LiveReceiver {
                                 receiver: Some(ReceiverMetadata {
                                     bearer: *bearer,
                                     channel_hz: Some(channels[idx]),
+                                    time_source: Some(ctx.time_source.into()),
+                                    ..ReceiverMetadata::default()
                                 }),
                                 aircraft: aircraft_summary(&pmsg),
                                 kinematics: pmsg.kinematics(),
@@ -670,6 +686,12 @@ impl LiveReceiver {
                                 receiver: Some(ReceiverMetadata {
                                     bearer: *bearer,
                                     channel_hz: Some(channels[idx]),
+                                    time_source: Some(ctx.time_source.into()),
+                                    signal_dbfs: Some(demod_frame.signal_dbfs),
+                                    noise_dbfs: Some(demod_frame.noise_dbfs),
+                                    freq_offset_hz: Some(
+                                        demod_frame.ppm_error * channels[idx] as f32 / 1_000_000.0,
+                                    ),
                                 }),
                                 aircraft: aircraft_summary(&pmsg),
                                 kinematics: pmsg.kinematics(),

@@ -56,7 +56,7 @@
 use crate::event::{
     Bearer, DecodedEvent, ProtocolMessage, ReceiverMetadata, SourceClass, SourceMetadata,
 };
-use crate::iq_pipeline::{collect_iq_frames, FrameContext, IqPipeline};
+use crate::iq_pipeline::{collect_iq_frames, EventClock, FrameContext, IqPipeline};
 use crate::source::{Address, Source};
 use crate::util::{bytes_to_hex, expanduser, infer_capture_params, RedisPublisher};
 use acars::decode::avlc::parse_avlc_frame;
@@ -158,6 +158,12 @@ pub(crate) struct Options {
     #[serde(default)]
     output: Option<String>,
     #[serde(default)]
+    verbose: bool,
+    #[serde(default)]
+    stations_file: Option<String>,
+    #[serde(skip)]
+    station_names: Option<datalink::wire::StationNames>,
+    #[serde(default)]
     stats: bool,
     #[serde(default)]
     window_start_sec: Option<f64>,
@@ -185,9 +191,15 @@ pub(crate) struct Options {
 #[derive(Debug, Default, Clone, Parser)]
 #[command(about = "VDL2 frontend for I/Q and SDR inputs")]
 pub(crate) struct Cli {
-    /// Dump a copy of decoded AVLC frames as JSONL
+    /// Append decoded JSONL events to this file (use --verbose to also print them)
     #[arg(short, long)]
     output: Option<String>,
+    /// Also print decoded events to stdout when --output is set
+    #[arg(short, long)]
+    verbose: bool,
+    /// Override embedded station metadata with a reference TXT or JSON file
+    #[arg(long)]
+    stations_file: Option<String>,
     /// Print demod/decode counters to stderr at end
     #[arg(long)]
     stats: bool,
@@ -226,6 +238,12 @@ impl Options {
     fn apply_cli_overrides(&mut self, cli: Cli) {
         if cli.output.is_some() {
             self.output = cli.output;
+        }
+        if cli.verbose {
+            self.verbose = true;
+        }
+        if cli.stations_file.is_some() {
+            self.stations_file = cli.stations_file;
         }
         if cli.stats {
             self.stats = true;
@@ -285,9 +303,12 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<()> {
     run_options(options, "vdl2").await
 }
 
-async fn run_options(options: Options, stats_name: &str) -> anyhow::Result<()> {
+async fn run_options(mut options: Options, stats_name: &str) -> anyhow::Result<()> {
+    if let Some(path) = &options.stations_file {
+        options.station_names = Some(datalink::wire::StationNames::load(expanduser(path))?);
+    }
     let mut output = if let Some(path) = options.output.as_deref() {
-        Some(BufWriter::new(File::create(expanduser(path))?))
+        Some(crate::util::append_jsonl(path)?)
     } else {
         None
     };
@@ -454,14 +475,27 @@ async fn decode_source(
         .collect();
 
     let mut stream = open_source(&effective_src).await?;
-    let run_start = SystemTime::now();
+    let run_start = if matches!(&effective_src.address, Address::File { .. }) {
+        EventClock::Samples(SystemTime::now())
+    } else {
+        EventClock::System
+    };
     let mut sample_indices = vec![0_u64; channels.len()];
     let mut stats = DecodeStats::default();
+    // Retain the subscriber during synchronous DSP work. Recreating ctrl_c()
+    // inside select drops it whenever a chunk wins and loses signals that
+    // arrive between reads. Poll shutdown first so registration is not starved.
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
 
     let run_result: anyhow::Result<()> = async {
         while let Some(chunk_result) = tokio::select! {
+            biased;
+            signal = &mut shutdown => {
+                signal?;
+                None
+            },
             chunk = stream.next() => chunk,
-            _ = tokio::signal::ctrl_c() => None,
         } {
             let chunk = chunk_result?;
             for channel_chunk in channelizer.process(&chunk) {
@@ -517,7 +551,7 @@ async fn decode_source(
 async fn handle_avlc_frame(
     channels: &[u32],
     options: &Options,
-    mut output: Option<&mut BufWriter<File>>,
+    output: Option<&mut BufWriter<File>>,
     redis: Option<&mut RedisPublisher>,
     mut collect: Option<&mut Vec<DecodedEvent>>,
     stats: &mut DecodeStats,
@@ -556,6 +590,12 @@ async fn handle_avlc_frame(
                 receiver: Some(ReceiverMetadata {
                     bearer: receiver_bearer,
                     channel_hz: Some(channels[ctx.channel_index]),
+                    time_source: Some(ctx.time_source.into()),
+                    signal_dbfs: Some(demod_frame.signal_dbfs),
+                    noise_dbfs: Some(demod_frame.noise_dbfs),
+                    freq_offset_hz: Some(
+                        demod_frame.ppm_error * channels[ctx.channel_index] as f32 / 1_000_000.0,
+                    ),
                 }),
                 aircraft: crate::merged::aircraft_summary(&pmsg),
                 kinematics: pmsg.kinematics(),
@@ -566,21 +606,72 @@ async fn handle_avlc_frame(
             if let Some(values) = collect.as_mut() {
                 values.push(event);
             } else {
-                let line = serde_json::to_string(&event)?;
-                println!("{line}");
-                if let Some(w) = output.as_mut() {
-                    writeln!(w, "{line}")?;
-                }
-                if let Some(redis) = redis {
-                    redis
-                        .publish(crate::util::redis_topic_for_record(&event.message), &line)
-                        .await;
-                }
+                let line = datalink::wire::to_json(&event, options.station_names.as_ref())?;
+                emit_json_line(
+                    output,
+                    redis,
+                    crate::util::redis_topic_for_record(&event.message),
+                    &line,
+                    options.verbose,
+                )
+                .await?;
             }
         }
         Err(_err) => {
             stats.avlc_parse_fail += 1;
         }
+    }
+    Ok(())
+}
+
+async fn emit_json_line(
+    output: Option<&mut BufWriter<File>>,
+    redis: Option<&mut RedisPublisher>,
+    topic: &str,
+    line: &str,
+    verbose: bool,
+) -> anyhow::Result<()> {
+    let print = output.is_none() || verbose;
+    persist_json_line(output, line)?;
+    if let Some(redis) = redis {
+        redis.publish(topic, line).await;
+    }
+    // Do not show a record before the configured Redis publication completes.
+    // File persistence is first and remains independent of a delayed Redis ACK.
+    if print {
+        writeln!(std::io::stdout().lock(), "{line}")?;
+    }
+    Ok(())
+}
+
+fn persist_json_line(output: Option<&mut BufWriter<File>>, line: &str) -> anyhow::Result<()> {
+    if let Some(writer) = output {
+        writeln!(writer, "{line}")?;
+        writer.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn write_json_line(
+    output: Option<&mut BufWriter<File>>,
+    line: &str,
+    verbose: bool,
+) -> anyhow::Result<()> {
+    write_json_line_to(output, &mut std::io::stdout().lock(), line, verbose)
+}
+
+#[cfg(test)]
+fn write_json_line_to<W: Write>(
+    output: Option<&mut BufWriter<File>>,
+    stdout: &mut W,
+    line: &str,
+    verbose: bool,
+) -> anyhow::Result<()> {
+    let print = output.is_none() || verbose;
+    persist_json_line(output, line)?;
+    if print {
+        writeln!(stdout, "{line}")?;
     }
     Ok(())
 }
@@ -795,6 +886,120 @@ fn in_window(seconds: f64, start: Option<f64>, end: Option<f64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn file_is_persisted_before_a_delayed_redis_acknowledgement() {
+        use tokio::io::AsyncWriteExt;
+        let path =
+            std::env::temp_dir().join(format!("datalink-redis-order-{}.jsonl", std::process::id()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let published = std::sync::Arc::new(tokio::sync::Notify::new());
+        let notice = published.clone();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(socket);
+            while let Some(args) = crate::util::redis_test_support::command(&mut reader)
+                .await
+                .unwrap()
+            {
+                if args[0] == "PUBLISH" {
+                    notice.notify_one();
+                    wait.await.unwrap();
+                    reader.get_mut().write_all(b":1\r\n").await.unwrap();
+                    return;
+                }
+                reader.get_mut().write_all(b"+OK\r\n").await.unwrap();
+            }
+        });
+        let mut redis = RedisPublisher::connect(&url, 0).await.unwrap();
+        let output_path = path.clone();
+        let emission = tokio::spawn(async move {
+            let mut output = crate::util::append_jsonl(output_path.to_str().unwrap()).unwrap();
+            emit_json_line(
+                Some(&mut output),
+                Some(&mut redis),
+                "test",
+                "{\"frame\":\"aa\"}",
+                false,
+            )
+            .await
+            .unwrap();
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), published.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"frame\":\"aa\"}\n"
+        );
+        assert!(!emission.is_finished(), "publication must await Redis ACK");
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), emission)
+            .await
+            .unwrap()
+            .unwrap();
+        server.await.unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn output_record_is_visible_before_the_writer_is_dropped() {
+        let path = std::env::temp_dir().join(format!(
+            "datalink-vdl2-output-{}-{}.jsonl",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut writer = BufWriter::new(File::create_new(&path).unwrap());
+        write_json_line(Some(&mut writer), "{\"event\":\"message\"}", false).unwrap();
+        let contents_before_close = std::fs::read_to_string(&path).unwrap();
+        drop(writer);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(contents_before_close, "{\"event\":\"message\"}\n");
+    }
+
+    #[test]
+    fn verbose_mirrors_file_output_without_changing_stdout_default() {
+        let path = std::env::temp_dir().join(format!(
+            "datalink-vdl2-verbose-{}-{}.jsonl",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut writer = BufWriter::new(File::create_new(&path).unwrap());
+        let mut stdout = Vec::new();
+        write_json_line_to(Some(&mut writer), &mut stdout, "quiet", false).unwrap();
+        assert!(stdout.is_empty());
+        write_json_line_to(Some(&mut writer), &mut stdout, "mirrored", true).unwrap();
+        assert_eq!(stdout, b"mirrored\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "quiet\nmirrored\n");
+        write_json_line_to(None, &mut stdout, "default", false).unwrap();
+        assert_eq!(stdout, b"mirrored\ndefault\n");
+        drop(writer);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn verbose_cli_flag_is_optional_and_accepts_short_alias() {
+        #[derive(Parser)]
+        struct TestArgs {
+            #[command(flatten)]
+            cli: Cli,
+        }
+        assert!(!TestArgs::try_parse_from(["vdl2"]).unwrap().cli.verbose);
+        for flag in ["--verbose", "-v"] {
+            let cli = TestArgs::try_parse_from(["vdl2", flag]).unwrap().cli;
+            let mut options = Options::default();
+            options.apply_cli_overrides(cli);
+            assert!(options.verbose);
+        }
+    }
 
     fn file_source(file: &str) -> Source {
         Source {

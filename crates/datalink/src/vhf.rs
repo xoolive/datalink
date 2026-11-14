@@ -50,7 +50,7 @@
 use crate::event::{
     Bearer, DecodedEvent, ProtocolMessage, ReceiverMetadata, SourceClass, SourceMetadata,
 };
-use crate::iq_pipeline::{collect_iq_frames, FrameContext, IqPipeline};
+use crate::iq_pipeline::{collect_iq_frames, EventClock, FrameContext, IqPipeline};
 use crate::source::{Address, Source};
 use crate::util::{bytes_to_hex, expanduser, infer_capture_params, RedisPublisher};
 use acars::decode::acars::{parse_acars_frame, MessageDirection};
@@ -230,9 +230,7 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<()> {
         "missing source; pass an explicit source such as file://capture.cu8, -, or rtlsdr://"
     );
     let mut output = if let Some(path) = options.output.as_deref() {
-        Some(std::io::BufWriter::new(std::fs::File::create(expanduser(
-            path,
-        ))?))
+        Some(crate::util::append_jsonl(path)?)
     } else {
         None
     };
@@ -387,14 +385,21 @@ async fn decode_source(
         .collect();
 
     let mut stream = open_source(&effective_src).await?;
-    let run_start = SystemTime::now();
+    let run_start = if matches!(&effective_src.address, Address::File { .. }) {
+        EventClock::Samples(SystemTime::now())
+    } else {
+        EventClock::System
+    };
     let mut sample_indices = vec![0_u64; channels.len()];
     let mut stats = DecodeStats::default();
 
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
     let run_result: anyhow::Result<()> = async {
         while let Some(chunk_result) = tokio::select! {
+            biased;
+            signal = &mut shutdown => { signal?; None },
             chunk = stream.next() => chunk,
-            _ = tokio::signal::ctrl_c() => None,
         } {
             let chunk = chunk_result?;
             for channel_chunk in channelizer.process(&chunk) {
@@ -477,6 +482,8 @@ async fn handle_acars_frame(
                 receiver: Some(ReceiverMetadata {
                     bearer: receiver_bearer,
                     channel_hz: Some(channels[ctx.channel_index]),
+                    time_source: Some(ctx.time_source.into()),
+                    ..ReceiverMetadata::default()
                 }),
                 aircraft: crate::merged::aircraft_summary(&pmsg),
                 kinematics: pmsg.kinematics(),
@@ -487,17 +494,18 @@ async fn handle_acars_frame(
             if let Some(values) = sinks.collect.as_mut() {
                 values.push(event);
             } else {
-                let line = serde_json::to_string(&event)?;
-                println!("{line}");
+                let line = datalink::wire::to_json(&event, None)?;
                 if let Some(writer) = sinks.output.as_mut() {
                     use std::io::Write;
                     writeln!(writer, "{line}")?;
+                    writer.flush()?;
                 }
                 if let Some(redis) = sinks.redis {
                     redis
                         .publish(crate::util::redis_topic_for_record(&event.message), &line)
                         .await;
                 }
+                println!("{line}");
             }
         }
         Err(_) => stats.parse_fail += 1,
