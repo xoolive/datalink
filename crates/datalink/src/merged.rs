@@ -24,7 +24,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 
 use crate::event::{
-    Aircraft, Bearer, DecodedEvent, ProtocolMessage, ReceiverMetadata, SourceClass, SourceMetadata,
+    Bearer, DecodedEvent, ProtocolMessage, ReceiverMetadata, SourceClass, SourceMetadata,
 };
 
 /// Top-level TOML configuration for merged receiver mode.
@@ -738,80 +738,12 @@ fn default_vhf_channels() -> Vec<u32> {
     ]
 }
 
+pub(crate) use datalink::normalize::aircraft_summary;
+
 fn default_vdl2_channels() -> Vec<u32> {
     (0..17).map(|i| 136_600_000_u32 + i * 25_000).collect()
 }
 
-/// Extract a compact aircraft identity summary from any protocol message.
-pub(crate) fn aircraft_summary(msg: &ProtocolMessage) -> Option<Aircraft> {
-    match msg {
-        ProtocolMessage::Avlc(frame) => {
-            let icao24 = if frame.src.is_aircraft() {
-                Some(format!("{:06x}", frame.src.icao24))
-            } else if frame.dst.is_aircraft() {
-                Some(format!("{:06x}", frame.dst.icao24))
-            } else {
-                None
-            };
-            let registration =
-                if let Some(acars::decode::avlc::AvlcPayload::Acars(msg)) = &frame.payload {
-                    Some(msg.reg.clone())
-                } else {
-                    None
-                };
-            if icao24.is_some() || registration.is_some() {
-                Some(Aircraft {
-                    icao24,
-                    aircraft_id: None,
-                    registration,
-                })
-            } else {
-                None
-            }
-        }
-        ProtocolMessage::Acars(msg) => Some(Aircraft {
-            icao24: None,
-            aircraft_id: None,
-            registration: Some(msg.reg.clone()),
-        }),
-        ProtocolMessage::Hfdl(hf) => {
-            if let acars::decode::hfdl::HfdlPdu::Mpdu(acars::decode::hfdl::Mpdu::Downlink(dl)) =
-                &hf.pdu
-            {
-                Some(Aircraft {
-                    icao24: None,
-                    aircraft_id: Some(dl.src_aircraft_id as u64),
-                    registration: None,
-                })
-            } else {
-                None
-            }
-        }
-        ProtocolMessage::Airframes(af) => {
-            // TODO avoid allocating new strings
-            let icao24 = crate::airframes::extract_airframes_aircraft(af);
-            let registration = crate::airframes::extract_airframes_registration(&af.payload);
-            let aircraft_id = af.payload.airframe_id.filter(|id| *id != 0);
-            if icao24.is_some() || registration.is_some() || aircraft_id.is_some() {
-                Some(Aircraft {
-                    icao24,
-                    aircraft_id,
-                    registration,
-                })
-            } else {
-                None
-            }
-        }
-        ProtocolMessage::App(app) => match &**app {
-            acars::decode::payload::AcarsAppPayload::Arinc622(msg) => Some(Aircraft {
-                icao24: None,
-                aircraft_id: None,
-                registration: Some(msg.registration.clone()),
-            }),
-            _ => None,
-        },
-    }
-}
 
 #[cfg(test)]
 mod tests {

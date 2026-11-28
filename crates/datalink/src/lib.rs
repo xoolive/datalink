@@ -4,9 +4,10 @@
 //! users. CLI JSONL/Redis uses the flatter `wire` projection when enabled.
 
 pub mod event;
+/// Airframes.io normalisation and aircraft summaries, without I/O.
+pub mod normalize;
 /// Embedded ground-station records and public lookup helpers (no CLI required).
 pub mod stations;
-#[cfg(feature = "cli")]
 pub mod wire;
 
 pub use acars;

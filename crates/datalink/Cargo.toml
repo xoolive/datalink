@@ -18,7 +18,6 @@ cli = [
     "acars/rasn",
     "dep:anyhow",
     "dep:clap",
-    "dep:hex",
     "dep:desperado",
     "dep:thiserror",
     "dep:rustfft",
@@ -52,7 +51,7 @@ acars = { version = "0.3.0", path = "../acars", default-features = false }
 serde.workspace = true
 anyhow = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
-hex = { workspace = true, optional = true }
+hex.workspace = true
 serde_json.workspace = true
 desperado = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
