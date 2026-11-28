@@ -165,25 +165,90 @@ pub(crate) async fn run_config_source(
     run_source(&airframes, SourceMetadata::try_from(source)?, output).await
 }
 
+/// Waits before reconnecting: doubles from `RECONNECT_MIN` up to
+/// `RECONNECT_MAX`, and starts again from the minimum once a session has
+/// lasted `STABLE_SESSION`.
+const RECONNECT_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+const RECONNECT_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+const STABLE_SESSION: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Why a websocket session ended.
+enum SessionEnd {
+    /// The connection failed or was closed (reset by peer, handshake,
+    /// end of stream): connect again.
+    Disconnected(anyhow::Error),
+    /// Writing the output failed: give up.
+    Output(anyhow::Error),
+}
+
+/// Runs the Airframes websocket, reconnecting whenever the connection
+/// drops; only output failures end it.
 async fn run_source(
     source: &Source,
     source_meta: SourceMetadata,
     output: &mut OutputSink,
 ) -> anyhow::Result<()> {
+    let mut delay = RECONNECT_MIN;
+    loop {
+        let started = std::time::Instant::now();
+        match run_session(source, &source_meta, output).await {
+            SessionEnd::Output(error) => return Err(error),
+            SessionEnd::Disconnected(error) => {
+                if started.elapsed() >= STABLE_SESSION {
+                    delay = RECONNECT_MIN;
+                }
+                eprintln!(
+                    "{}: {error:#}; reconnecting in {}s",
+                    source.label(),
+                    delay.as_secs()
+                );
+                // Keep what was received so far on disk meanwhile.
+                output.flush()?;
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(RECONNECT_MAX);
+            }
+        }
+    }
+}
+
+/// One websocket connection, from the handshake until it ends.
+async fn run_session(
+    source: &Source,
+    source_meta: &SourceMetadata,
+    output: &mut OutputSink,
+) -> SessionEnd {
+    use tokio_tungstenite::tungstenite::Message;
+    macro_rules! net {
+        ($e:expr) => {
+            match $e {
+                Ok(value) => value,
+                Err(error) => return SessionEnd::Disconnected(error.into()),
+            }
+        };
+    }
+    macro_rules! out {
+        ($e:expr) => {
+            match $e {
+                Ok(value) => value,
+                Err(error) => return SessionEnd::Output(error.into()),
+            }
+        };
+    }
+
     let selected_events = source.events.clone();
     let capture_all = selected_events.iter().any(|event| event == "*");
-    let mut request =
+    let mut request = net!(
         tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
             source.websocket.as_str(),
-        )?;
+        )
+    );
     request.headers_mut().insert(
         "Origin",
         tokio_tungstenite::tungstenite::http::HeaderValue::from_static("https://app.airframes.io"),
     );
-    let mut ws = websocket_connect(&source.websocket, request).await?;
+    let mut ws = net!(websocket_connect(&source.websocket, request).await);
     while let Some(message) = ws.next().await {
-        let message = message?;
-        if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+        if let Message::Text(text) = net!(message) {
             if text.starts_with('0') {
                 break;
             }
@@ -193,21 +258,15 @@ async fn run_source(
     let auth = AirframesAuth {
         token: source.token.as_deref().unwrap_or(""),
     };
-    ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        format!("40{}", serde_json::to_string(&auth)?).into(),
-    ))
-    .await?;
+    let auth = out!(serde_json::to_string(&auth));
+    net!(ws.send(Message::Text(format!("40{auth}").into())).await);
 
     while let Some(message) = ws.next().await {
-        let message = message?;
-        match message {
-            tokio_tungstenite::tungstenite::Message::Text(text) => {
+        match net!(message) {
+            Message::Text(text) => {
                 for packet in text.split('\u{1e}') {
                     if packet == "2" {
-                        ws.send(tokio_tungstenite::tungstenite::Message::Text(
-                            "3".to_string().into(),
-                        ))
-                        .await?;
+                        net!(ws.send(Message::Text("3".to_string().into())).await);
                         continue;
                     }
                     let Some((event, payload)) = parse_socketio_event(packet) else {
@@ -216,19 +275,20 @@ async fn run_source(
                     if !capture_all && !selected_events.iter().any(|wanted| wanted == &event) {
                         continue;
                     }
-                    let decoded = normalize_payload(source_meta.clone(), &event, payload)?;
-                    output.emit(decoded).await?;
+                    let decoded = out!(normalize_payload(source_meta.clone(), &event, payload));
+                    out!(output.emit(decoded).await);
                 }
             }
-            tokio_tungstenite::tungstenite::Message::Ping(payload) => {
-                ws.send(tokio_tungstenite::tungstenite::Message::Pong(payload))
-                    .await?;
+            Message::Ping(payload) => {
+                net!(ws.send(Message::Pong(payload)).await);
             }
-            tokio_tungstenite::tungstenite::Message::Close(_) => break,
+            Message::Close(frame) => {
+                return SessionEnd::Disconnected(anyhow::anyhow!("closed by the server ({frame:?})"));
+            }
             _ => {}
         }
     }
-    Ok(())
+    SessionEnd::Disconnected(anyhow::anyhow!("connection ended"))
 }
 
 /// Convert one upstream Airframes event payload into the common decoded-event envelope.
