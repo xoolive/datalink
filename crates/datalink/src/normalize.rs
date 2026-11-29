@@ -95,6 +95,7 @@ pub fn normalize_airframes(
             let direction = infer_airframes_direction(
                 payload.label.as_deref().unwrap_or(""),
                 payload.link_direction.as_deref(),
+                text,
             );
             decode_acars_text_payload(
                 payload.label.as_deref().unwrap_or(""),
@@ -113,8 +114,10 @@ pub fn normalize_airframes(
         use acars::decode::compact::ExtractKinematics;
         app.kinematics()
     });
+    // What the message itself reports (an ADS-C or CPDLC position) wins over
+    // Airframes' own tracking of the aircraft, which may lag behind it.
     let kinematics = match (raw_kinematics, app_kinematics) {
-        (Some(raw), Some(app)) => Some(raw.merge(app)),
+        (Some(raw), Some(app)) => Some(app.merge(raw)),
         (Some(raw), None) => Some(raw),
         (None, Some(app)) => Some(app),
         (None, None) => None,
@@ -246,32 +249,99 @@ pub fn extract_airframes_registration(row: &AirframesPayload) -> Option<String> 
         .map(str::to_string)
 }
 
+/// The ARINC 622 envelope in an Airframes text, wherever it starts: after
+/// a `/` (`L63ABR0025/FUKJJYA.ADSB-17803…`, behind a flight or sequence
+/// prefix) or at the start of a word (`- #MD/A6 OAKODYA.ADS.N8777Q…`, where
+/// the `/` belongs to the SATCOM header), whether a dot follows the IMI or
+/// not (a seven-character registration fills the field: `.AT1B-18778`).
 fn normalize_arinc622_text(text: &str) -> Option<String> {
-    if text.starts_with('/') {
-        return has_arinc622_imi(text).then(|| text.to_string());
+    text.split_whitespace().find_map(|word| {
+        // Each place the ATSU address may start: the word itself, or after a `/`.
+        std::iter::once(0)
+            .chain(word.match_indices('/').map(|(i, _)| i + 1))
+            .find_map(|start| {
+                let rest = &word[start..];
+                let dot = rest.find('.')?;
+                let atsu = &rest[..dot];
+                let imi = rest.get(dot + 1..dot + 4)?;
+                let plausible = (4..=8).contains(&atsu.len())
+                    && atsu.bytes().all(|b| b.is_ascii_alphanumeric());
+                (plausible && ARINC622_IMIS.contains(&imi))
+                    .then(|| without_payload_hyphens(&format!("/{rest}"), dot + 5))
+            })
+    })
+}
+
+/// Airframes texts sometimes carry a `-` inside the hex payload
+/// (`…41030946-DA94…`); without it the payload decodes. Only the payload
+/// is cleaned, after the seven-character registration field, which may
+/// hold a hyphen of its own (B-17803). `header` is the length up to the IMI.
+fn without_payload_hyphens(envelope: &str, header: usize) -> String {
+    let start = header + 7;
+    match envelope.get(start..) {
+        Some(payload) if payload.contains('-') => {
+            let cleaned: String = payload.chars().filter(|c| *c != '-').collect();
+            if cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+                format!("{}{cleaned}", &envelope[..start])
+            } else {
+                envelope.to_string()
+            }
+        }
+        _ => envelope.to_string(),
     }
-    for token in text.split_whitespace().rev() {
-        if has_arinc622_imi(token) {
-            return Some(format!("/{token}"));
+}
+
+const ARINC622_IMIS: [&str; 6] = ["AT1", "CR1", "CC1", "DR1", "ADS", "DIS"];
+
+/// The direction of an Airframes message: from its ACARS label (AA and A6
+/// go to the aircraft: CPDLC and ADS-C contract requests; BA and B6 come
+/// from it), or the label carried in a SATCOM text (`- #MD/A6 …` under label
+/// H1), else Airframes' link direction.
+fn infer_airframes_direction(label: &str, link_direction: Option<&str>, text: &str) -> MessageDirection {
+    let carried = text
+        .split_whitespace()
+        .find(|word| word.starts_with('#'))
+        .and_then(|word| word.split('/').nth(1));
+    for label in std::iter::once(label).chain(carried) {
+        match label {
+            "AA" | "A6" => return MessageDirection::GroundToAir,
+            "BA" | "B6" => return MessageDirection::AirToGround,
+            _ => {}
         }
     }
-    None
+    match link_direction {
+        Some("uplink") => MessageDirection::GroundToAir,
+        Some("downlink") => MessageDirection::AirToGround,
+        _ => MessageDirection::Unknown,
+    }
 }
 
-fn has_arinc622_imi(text: &str) -> bool {
-    [".AT1.", ".CR1.", ".CC1.", ".DR1.", ".ADS."]
-        .iter()
-        .any(|needle| text.contains(needle))
-}
+#[cfg(test)]
+mod tests {
+    use super::normalize_arinc622_text;
 
-fn infer_airframes_direction(label: &str, link_direction: Option<&str>) -> MessageDirection {
-    match label {
-        "AA" => MessageDirection::GroundToAir,
-        "BA" => MessageDirection::AirToGround,
-        _ => match link_direction {
-            Some("uplink") => MessageDirection::GroundToAir,
-            Some("downlink") => MessageDirection::AirToGround,
-            _ => MessageDirection::Unknown,
-        },
+    #[test]
+    fn envelope_found_after_a_prefix_and_without_a_dot_after_the_imi() {
+        assert_eq!(
+            normalize_arinc622_text("L63ABR0025/FUKJJYA.ADSB-1780307120A8B4").as_deref(),
+            Some("/FUKJJYA.ADSB-1780307120A8B4")
+        );
+        assert_eq!(
+            normalize_arinc622_text("/BNECAYA.ADS.9V-SNB033B8AC5").as_deref(),
+            Some("/BNECAYA.ADS.9V-SNB033B8AC5")
+        );
+        assert_eq!(normalize_arinc622_text("POSA1N50474E  6299,MAT-03"), None);
+        assert!(matches!(
+            super::infer_airframes_direction("H1", None, "- #MD/A6 OAKODYA.ADS.N8777Q0805140A2834A1"),
+            acars::decode::acars::MessageDirection::GroundToAir
+        ));
+        assert_eq!(
+            normalize_arinc622_text("- #MD/A6 OAKODYA.ADS.N8777Q0805140A2834A1\r\n").as_deref(),
+            Some("/OAKODYA.ADS.N8777Q0805140A2834A1")
+        );
+        assert_eq!(
+            normalize_arinc622_text("L63ABR0025/FUKJJYA.ADSB-1780307120A8B41030946-DA941F").as_deref(),
+            Some("/FUKJJYA.ADSB-1780307120A8B41030946DA941F")
+        );
     }
 }
