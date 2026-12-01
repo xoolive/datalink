@@ -34,7 +34,7 @@ jobs:
           node-version: 24
           registry-url: "https://registry.npmjs.org"
 
-      - uses: taiki-e/install-action@v2.85.4
+      - uses: taiki-e/install-action@v2.90.11
         with:
           tool: wasm-pack
 
