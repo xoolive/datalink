@@ -34,6 +34,8 @@ cli = [
     "dep:toml",
 ]
 sdr = ["cli"]
+# Datalink from I/Q samples (no I/O): DatalinkReceiver.
+receiver = ["acars/demod", "dep:desperado", "dep:num-complex"]
 rtlsdr = ["sdr", "desperado/rtlsdr"]
 airspy = ["sdr", "desperado/airspy"]
 hackrf = ["sdr", "desperado/hackrf"]
@@ -45,6 +47,10 @@ name = "datalink"
 path = "src/main.rs"
 required-features = ["cli"]
 
+[[example]]
+name = "receiver_file"
+required-features = ["receiver"]
+
 [dependencies]
 chrono.workspace = true
 acars = { version = "0.3.0", path = "../acars", default-features = false }
@@ -54,6 +60,7 @@ clap = { workspace = true, optional = true }
 hex.workspace = true
 serde_json.workspace = true
 desperado = { workspace = true, optional = true }
+num-complex = { version = "0.4", optional = true }
 thiserror = { workspace = true, optional = true }
 rustfft = { version = "6", optional = true }
 dirs = { version = "6", optional = true }

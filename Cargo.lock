@@ -562,6 +562,7 @@ dependencies = [
  "hex",
  "hound",
  "http",
+ "num-complex",
  "redis",
  "rustfft",
  "rustls",
@@ -582,10 +583,13 @@ version = "0.3.0"
 dependencies = [
  "acars",
  "datalink",
+ "desperado",
+ "futures",
  "hex",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
  "uniffi",
 ]
 
@@ -630,9 +634,9 @@ dependencies = [
 
 [[package]]
 name = "desperado"
-version = "0.5.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5d0a44460d70b19d05d16517e0e0b5696c45dc77debc5af11c5f6cfdd53cfa1"
+checksum = "6083afcf521a1a181cf477c58e9f0aac50da1981e7ada248705cde5f983ae603"
 dependencies = [
  "async-compression",
  "biquad",
@@ -643,11 +647,11 @@ dependencies = [
  "rs-hackrf",
  "rs-rtl",
  "rs-spy",
+ "rustfft",
  "serde",
  "soapysdr",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "zstd",
 ]
 
@@ -1195,12 +1199,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lazy_static"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
-
-[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1696,9 +1694,9 @@ dependencies = [
 
 [[package]]
 name = "rs-hackrf"
-version = "0.5.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53727ffef8d8092a9e9f0bbce1350deed0a75ee41a9404986d4dce72034c16bf"
+checksum = "ff99e740b75d22abb329330de1db89348f2b9fcba16063f3621d2c3f11c3852b"
 dependencies = [
  "nusb",
  "thiserror",
@@ -1707,9 +1705,9 @@ dependencies = [
 
 [[package]]
 name = "rs-rtl"
-version = "0.5.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2260a79b7705ad9da2b8c4acfa84f0a09f28a02031b768f88bdf32e3faa33c6"
+checksum = "ce58f0e8b63d70c30157ccb33172b0fd0783e19bde2300f3da048d195ed25945"
 dependencies = [
  "nusb",
  "thiserror",
@@ -1718,9 +1716,9 @@ dependencies = [
 
 [[package]]
 name = "rs-spy"
-version = "0.5.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e82b5d2fa2af7072cf8881f0a7a97fa0c125743493db56f1bc1d87c2a7d3abdc"
+checksum = "643f96ff7c09c3154f5051cef0867e9ebf5e3763d8ace68d5029b7ef0c67c140"
 dependencies = [
  "num-complex",
  "nusb",
@@ -1934,15 +1932,6 @@ name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
-
-[[package]]
-name = "sharded-slab"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
-dependencies = [
- "lazy_static",
-]
 
 [[package]]
 name = "shlex"
@@ -2169,15 +2158,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "thread_local"
-version = "1.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f60246a4944f24f6e018aa17cdeffb7818b76356965d03b07d6a9886e8962185"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "tinystr"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2334,32 +2314,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
- "valuable",
-]
-
-[[package]]
-name = "tracing-log"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
-dependencies = [
- "log",
- "once_cell",
- "tracing-core",
-]
-
-[[package]]
-name = "tracing-subscriber"
-version = "0.3.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
-dependencies = [
- "nu-ansi-term",
- "sharded-slab",
- "smallvec",
- "thread_local",
- "tracing-core",
- "tracing-log",
 ]
 
 [[package]]
@@ -2594,12 +2548,6 @@ checksum = "ddd74a9687298c6858e9b88ec8935ec45d22e8fd5e6394fa1bd4e99a87789c76"
 dependencies = [
  "getrandom 0.4.2",
 ]
-
-[[package]]
-name = "valuable"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "version_check"
