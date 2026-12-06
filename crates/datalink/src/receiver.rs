@@ -147,11 +147,27 @@ const HALF_CHANNEL: u32 = 12_500;
 /// as many of their channels as the band holds (the most used first when
 /// they do not all fit), none on the centre (an RTL-SDR's DC spike).
 pub fn plan(services: &[Service], region: Region, sample_rate: u32) -> Plan {
-    let mut wanted: Vec<(Service, u32)> = services
+    let wanted: Vec<(Service, u32)> = services
         .iter()
         .flat_map(|&s| s.channels(region).iter().map(move |&f| (s, f)))
         .collect();
-    wanted.dedup();
+    plan_channels(wanted, sample_rate)
+}
+
+/// The lowest sample rate taking all these channels (Hz), centre shifted
+/// off them included; at least twice the demodulators' rate.
+pub fn required_rate(channels: &[u32]) -> u32 {
+    let low = channels.iter().min().copied().unwrap_or(0);
+    let high = channels.iter().max().copied().unwrap_or(0);
+    let span = ((high - low + 4 * HALF_CHANNEL) as f64 / USABLE).ceil() as u32;
+    span.max(2 * Service::Acars.channel_rate())
+}
+
+/// Places a device's centre for these channels (the first preferred when
+/// they do not all fit) at `sample_rate`, none on the centre.
+pub fn plan_channels(mut wanted: Vec<(Service, u32)>, sample_rate: u32) -> Plan {
+    let mut seen = std::collections::HashSet::new();
+    wanted.retain(|c| seen.insert(*c));
     // Room for the channels' width and a shift off the centre.
     let width = (sample_rate as f64 * USABLE) as u32;
     let span = width.saturating_sub(4 * HALF_CHANNEL);
@@ -467,6 +483,26 @@ fn event(
         kinematics: message.kinematics(),
         raw_frame_hex: Some(hex::encode(bytes)),
         message,
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn the_required_rate_takes_every_channel() {
+        let channels = Service::Vdl2.channels(Region::Europe);
+        let rate = required_rate(channels);
+        let plan = plan(&[Service::Vdl2], Region::Europe, rate);
+        assert!(plan.left_out.is_empty(), "{plan:?}");
+        assert!(rate < 500_000, "{rate}");
+        let one = plan_channels(
+            vec![(Service::Vdl2, 136_975_000)],
+            required_rate(&[136_975_000]),
+        );
+        assert_eq!(one.channels.len(), 1);
+        assert_ne!(one.center_hz, 136_975_000);
     }
 }
 

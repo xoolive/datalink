@@ -13,7 +13,7 @@ use desperado::{DeviceConfig, Gain, GainElement, GainElementName, IqAsyncSource}
 use futures::StreamExt;
 
 /// A datalink service carried on VHF.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum DatalinkService {
     /// Classic ACARS (131 MHz band).
     Acars,
@@ -40,7 +40,7 @@ impl From<Service> for DatalinkService {
 }
 
 /// One channel of a service.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct DatalinkChannel {
     pub service: DatalinkService,
     pub frequency_hz: u32,
@@ -63,6 +63,65 @@ fn channels(list: &[(Service, u32)]) -> Vec<DatalinkChannel> {
             frequency_hz,
         })
         .collect()
+}
+
+/// Where a receiver is: each region uses its own channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DatalinkRegion {
+    Europe,
+    /// The United States and Canada.
+    NorthAmerica,
+    /// Every channel known anywhere.
+    World,
+}
+
+impl From<DatalinkRegion> for Region {
+    fn from(region: DatalinkRegion) -> Self {
+        match region {
+            DatalinkRegion::Europe => Self::Europe,
+            DatalinkRegion::NorthAmerica => Self::NorthAmerica,
+            DatalinkRegion::World => Self::World,
+        }
+    }
+}
+
+/// The region of a country (ISO 3166 code).
+#[uniffi::export]
+pub fn datalink_region(country: String) -> DatalinkRegion {
+    match Region::of_country(&country) {
+        Region::Europe => DatalinkRegion::Europe,
+        Region::NorthAmerica => DatalinkRegion::NorthAmerica,
+        Region::World => DatalinkRegion::World,
+    }
+}
+
+/// A service's channels in a region (Hz), most used first.
+#[uniffi::export]
+pub fn datalink_channels(service: DatalinkService, region: DatalinkRegion) -> Vec<u32> {
+    Service::from(service).channels(region.into()).to_vec()
+}
+
+/// The lowest sample rate taking all these channels.
+#[uniffi::export]
+pub fn datalink_required_rate(channels: Vec<DatalinkChannel>) -> u32 {
+    let frequencies: Vec<u32> = channels.iter().map(|c| c.frequency_hz).collect();
+    receiver::required_rate(&frequencies)
+}
+
+/// Where to centre a device sampling at `sample_rate` for these channels
+/// (the first preferred when they do not all fit).
+#[uniffi::export]
+pub fn datalink_plan_channels(channels: Vec<DatalinkChannel>, sample_rate: u32) -> DatalinkPlan {
+    let wanted = channels
+        .iter()
+        .map(|c| (Service::from(c.service), c.frequency_hz))
+        .collect();
+    let plan = receiver::plan_channels(wanted, sample_rate);
+    DatalinkPlan {
+        center_hz: plan.center_hz,
+        channels: self::channels(&plan.channels),
+        left_out: self::channels(&plan.left_out),
+    }
 }
 
 /// Where to centre a device sampling at `sample_rate` to take the channels

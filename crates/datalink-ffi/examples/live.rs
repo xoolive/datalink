@@ -1,5 +1,5 @@
 //! Decodes datalink from a device for a while, through the Swift-facing
-//! receiver: `live <device URI> <acars|vdl2|both> <rate> <seconds> [country]`.
+//! receiver: `live <device URI> <acars|vdl2|both|vdl2:Hz,Hz…> <rate, 0: the least> <seconds> [country]`.
 
 use std::sync::Arc;
 
@@ -27,10 +27,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "vdl2" => vec![DatalinkService::Vdl2],
         _ => vec![DatalinkService::Acars, DatalinkService::Vdl2],
     };
-    let rate: u32 = args[3].parse()?;
-    let plan = datalink_plan(services, args.get(5).cloned(), rate);
+    // `vdl2:136775000,136975000`: these channels, at the rate they need (rate 0).
+    let chosen: Vec<DatalinkChannel> = args[2]
+        .strip_prefix("vdl2:")
+        .map(|list| {
+            list.split(',')
+                .filter_map(|f| f.parse().ok())
+                .map(|frequency_hz| DatalinkChannel {
+                    service: DatalinkService::Vdl2,
+                    frequency_hz,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut rate: u32 = args[3].parse()?;
+    if rate == 0 {
+        rate = datalink_required_rate(chosen.clone()).max(240_000);
+    }
+    let plan = if chosen.is_empty() {
+        datalink_plan(services, args.get(5).cloned(), rate)
+    } else {
+        datalink_plan_channels(chosen, rate)
+    };
     eprintln!(
-        "{:.4} MHz, {} channels, {} left out",
+        "{:.4} MHz at {rate} S/s, {} channels, {} left out",
         plan.center_hz as f64 / 1e6,
         plan.channels.len(),
         plan.left_out.len()
