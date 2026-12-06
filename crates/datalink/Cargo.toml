@@ -53,7 +53,7 @@ required-features = ["receiver"]
 
 [dependencies]
 chrono.workspace = true
-acars = { version = "0.3.0", path = "../acars", default-features = false }
+acars = { version = "0.4.0", path = "../acars", default-features = false }
 serde.workspace = true
 anyhow = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
