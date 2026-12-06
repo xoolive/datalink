@@ -1,225 +1,223 @@
 # Output format
 
-By default, `datalink` emits newline-delimited JSON on stdout.  
-Every decoded row uses a common `DecodedEvent` envelope.
+`datalink` emits JSONL messages. This beta output uses a common header and sibling
+protocol objects rather than the old `event` / `message` / `aircraft` envelope.
+There is **no schema version field** and **no deduplication**. Existing consumers
+of the older envelope need updating before using this output.
 
-## JSONL format
+The internal Rust `DecodedEvent` and protocol representations remain separate
+from this JSON projection. In particular, the new output must not be deserialized
+as the legacy `DecodedEvent` envelope. This change does not update Travel or Tangram.
 
-`datalink` normalizes all supported input paths into a common event shape.
+## Header and observations
 
-The output includes:
+Common fields, omitted when unavailable:
 
+- `timestamp`: Unix seconds, with an explicit `time_source` on native IQ frames;
+- `frame`: raw frame bytes, including their existing FCS where applicable, in lowercase hex;
 - `bearer`: `vhf`, `vdl2`, `hfdl`, `decoded`, or `unknown`;
-- `source`: file, SDR, websocket, or standalone decode metadata;
-- `receiver`: channel information for I/Q receivers;
-- `aircraft`: best-effort ICAO24, aircraft id, or registration;
-- `kinematics`: best-effort position, speed, altitude, or meteorological values;
-- `raw_frame_hex`: raw frame bytes when available;
-- `message`: the protocol-specific decoded body.
+- `icao24`: the identified aircraft, never a ground-station/broadcast address;
+- `registration`: registration from this message or upstream metadata;
+- `flight_id`: the ACARS flight identifier when carried by the message, not an inferred ATC callsign;
+- `station`, `direction`: normalized VDL2 addressing;
+- `station_name`, `station_full_name`, `station_latitude`, `station_longitude`: structured reference enrichment;
+- `kinematics`: the existing structured position/altitude/speed summary, when available;
+- `metadata`: reception observations. This prototype emits one item per decoded row.
 
-An ADS-C event captured from the airframes.io websocket feed looks like this:
+HFDL local aircraft IDs remain `aircraft_id`; they are not promoted to ICAO addresses.
+Aircraft identity is absent on ground broadcasts. FCS-failed AVLC frames retain typed
+raw addresses under `avlc`, but do not promote untrustworthy aircraft/station identity.
+Unknown AVLC address categories are explicitly unknown, not assumed to be aircraft.
 
-```json
-{
-  "event": "message",
-  "timestamp": 1781378212.80346,
-  "bearer": "unknown",
-  "source": {
-    "id": "airframes",
-    "name": "airframes.io",
-    "class": "events",
-    "format": "airframes.io"
-  },
-  "aircraft": {
-    "icao24": "3c4582",
-    "aircraft_id": 2727,
-    "registration": "D-AALB"
-  },
-  "kinematics": {
-    "position": {
-      "latitude": 45.166098,
-      "longitude": 24.740809
-    },
-    "altitude_ft": 37000,
-    "track": 116.67,
-    "derived_from": "airframes_flight"
-  },
-  "message": {
-    "kind": "airframes",
-    "data": {
-      "payload": {
-        "label": "A6",
-        "text": "/PIKCPYA.ADS.D-AALB08060A1812B113227921E314E5DD",
-        "from_hex": "90",
-        "to_hex": "3C4582",
-        "latitude": 0.0,
-        "longitude": 0.0,
-        "altitude": 0.0,
-        "track": null,
-        "source_type": "unknown",
-        "timestamp": 1781378212.80346,
-        "created_at": 1781378212.802201,
-        "frequency": 0.0,
-        "id": "6885605082",
-        "airframe_id": 2727,
-        "flight_id": 5544633336,
-        "tail": "D-AALB",
-        "link_direction": "uplink",
-        "airframe": {
-          "icao": "3C4582",
-          "tail": "D-AALB"
-        },
-        "flight": {
-          "latitude": 45.166098,
-          "longitude": 24.740809,
-          "altitude": 37000.0,
-          "track": 116.67
-        }
-      },
-      "dst": {
-        "icao24": "3c4582",
-        "addr_type": "aircraft"
-      },
-      "app": {
-        "kind": "arinc622",
-        "data": {
-          "atsu_address": "PIKCPYA",
-          "imi": "ADS",
-          "registration": "D-AALB",
-          "payload": {
-            "kind": "adsc",
-            "data": {
-              "atsu_address": "PIKCPYA",
-              "registration": "D-AALB",
-              "tags": [
-                {
-                  "kind": "event_contract_request",
-                  "data": {
-                    "contract_number": 6,
-                    "groups": [
-                      {
-                        "kind": "lateral_deviation_change",
-                        "data": {
-                          "threshold_nm": 3.0
-                        }
-                      },
-                      {
-                        "kind": "vertical_speed_change",
-                        "data": {
-                          "threshold_ft_per_min": -5056
-                        }
-                      },
-                      {
-                        "kind": "altitude_range",
-                        "data": {
-                          "ceiling_ft": 220425,
-                          "floor_ft": 216675
-                        }
-                      },
-                      {
-                        "kind": "report_waypoint_changes"
-                      }
-                    ]
-                  }
-                }
-              ]
-            }
-          }
-        }
-      }
-    }
-  }
-}
-```
+Each metadata item preserves `source_id`, `name`, `source_class`, optional `format`
+and `channel_hz`. VDL2 additionally exposes measurements already calculated by the
+PHY: `signal_dbfs`, `noise_dbfs` and `freq_offset_hz`. dBFS estimates are not
+calibrated dBm or directly comparable to every receiver's RSSI scale. Sources
+without these measurements omit them rather than inventing values.
 
-For an ACARS frame decoded directly by the VHF path, the top-level envelope is the same, but `message.kind` is `"acars"` and `message.data` contains the ACARS fields such as `label`, `text`, and `app`.
+### Live clock versus file timing
 
-CPDLC elements also include `fragments`, a phrase AST compiled from the bundled CPDLC catalog templates. Each fragment is either literal text or a typed value slot. Consumers resolve a value slot from the element body: if `body.kind` equals the slot, use `body.data`; otherwise use `body.data[slot]`:
+Live SDR VDL2/VHF and merged IQ frames use **`SystemTime::now()` when the
+demodulator emits the frame**, with `time_source: "system"`. Neither sample count,
+nominal rate nor run-start time contributes to that live timestamp. It is a host
+observation time, not an RF/GNSS timestamp; queued decoding can still be delayed.
+Sample rates still matter for DSP correctness even though they no longer drive
+the live wall clock.
+
+File/stdin/WAV paths retain their existing run-start-plus-samples clock, explicitly
+labeled `time_source: "run_start_samples"`. This fallback is not a claim of the
+original capture's UTC. The capture-origin work in PR #31 remains separate.
+Re-decoding historical JSON preserves its recorded timestamps instead of replacing
+them with today's system time.
+
+No observations are combined. Identical frames and legitimate retransmissions
+remain separate rows until a separately designed deduplication stage exists.
+
+## VDL2 example
+
+Schematic example: frame hex is abbreviated, and the station label is illustrative.
+No payload fields are discarded merely to meet a nesting-depth limit.
 
 ```json
 {
-  "id": 20,
-  "catalog_name": "uM20Altitude",
-  "fragments": [
-    {
-      "kind": "text",
-      "data": "CLIMB TO AND MAINTAIN "
-    },
-    {
-      "kind": "value",
-      "data": "altitude"
-    }
-  ],
-  "body": {
-    "kind": "altitude",
-    "data": {
-      "kind": "flight_level",
-      "data": 320
-    }
+  "timestamp": 1794492448.215,
+  "time_source": "system",
+  "frame": "9460…12d",
+  "bearer": "vdl2",
+  "icao24": "392aed",
+  "registration": "F-GKXN",
+  "flight_id": "AF92PE",
+  "station": "2190e1",
+  "station_name": "LFPG",
+  "station_full_name": "Paris Charles de Gaulle France",
+  "station_latitude": 49.0,
+  "station_longitude": 2.6,
+  "direction": "downlink",
+  "avlc": {
+    "src": {"icao24": "392aed", "addr_type": "aircraft"},
+    "dst": {"icao24": "2190e1", "addr_type": "ground_station"},
+    "role": "Command",
+    "lcf": "I",
+    "ns": 4,
+    "nr": 5,
+    "poll": false,
+    "fcs_ok": true
   },
-  "is_additional": false
+  "acars": {
+    "mode": "2", "label": "B9", "msg_nb": "J03", "sequence": "A",
+    "block_id": "8", "ack": "NAK", "block_end": "ETX",
+    "text": "/LFPG.TI2/000LFPGA9F82"
+  },
+  "atis_request": {"airport": "LFPG", "current_atis": "A", "offset": 0, "crc": "9F82"},
+  "metadata": [{
+    "source_id": "mini", "name": "airspy:0", "source_class": "iq",
+    "channel_hz": 136850000, "signal_dbfs": -21.3,
+    "noise_dbfs": -45.0, "freq_offset_hz": -120.0
+  }]
 }
 ```
+
+For an uplink, `icao24` remains the destination aircraft, `station` is the source
+ground station, and `direction` is `uplink`. Ground-to-all-stations frames use
+`direction: "broadcast"` and omit aircraft identity.
+
+### Tagged AVLC control fields
+
+Old externally tagged form:
 
 ```json
-{
-  "id": 163,
-  "catalog_name": "uM163ICAOfacilitydesignationTp4table",
-  "fragments": [
-    {
-      "kind": "value",
-      "data": "icao_facility_designation"
-    },
-    {
-      "kind": "text",
-      "data": " "
-    },
-    {
-      "kind": "value",
-      "data": "tp4_table"
-    }
-  ],
-  "body": {
-    "kind": "icao_facility_designation_tp4_table",
-    "data": {
-      "icao_facility_designation": {
-        "kind": "icao",
-        "data": "FNAN"
-      },
-      "tp4_table": "label_a"
-    }
-  },
-  "is_additional": false
-}
+{"lcf": {"S": {"sfunc": "ReceiveReady", "recv_seq": 5, "pf": false}}}
 ```
 
-The exact nested body depends on the decoded protocol, but the top-level envelope is designed to make mixed sources easier to consume.
+New `avlc` fields (implemented with an internally tagged output enum):
+
+```json
+{"lcf": "S", "sfunc": "ReceiveReady", "nr": 5, "poll_final": false}
+```
+
+Information frames use `lcf: "I"`, `ns`, `nr`, `poll`. Unnumbered frames use
+`lcf: "U"`, `name`, `mfunc`, `poll_final`. The role is retained so the physical
+P/F bit can be interpreted as Poll or Final. Typed source/destination addresses
+and `fcs_ok` remain available for diagnosis and re-decoding.
+
+### Applications and structured protocols
+
+`avlc`, `acars`, `x25` and `xid` are sibling protocol objects when present. ACARS
+applications such as `atis_request` or `arinc622` are siblings too. The ACARS
+registration and flight identifier are promoted to the header, and its block ID
+is a scalar string rather than a second externally tagged wrapper.
+
+Genuine structured payloads stay structured: X.25 inner protocols, COTP message
+arrays, CPDLC elements/fragments, weather bundles, ARINC 622 headers and unknown
+fields are not arbitrarily flattened. Unknown AVLC payload bytes are retained as
+`payload: {"type": "unknown", "frame": "..."}`. Unit/scalar application variants
+use `application: {"type": "...", "data": ...}` where needed.
+
+Other bearers use the same header/metadata projection and preserve their decoded
+content under `acars`, `hfdl`, `airframes` or named application objects. This does
+not imply uniform address types or new protocol support.
+
+## Station-name enrichment
+
+The default reference is embedded as
+`crates/datalink/data/vdl2_stations.json`: 2,520 records, with source provenance and
+approximate coordinates where the reference supplies an unambiguous pair. No
+working-directory lookup or separate file is needed. The public library API
+`datalink::stations::{lookup, default_stations, STATIONS_JSON}` is available even
+without the CLI/default features. See the bundled `data/README.md` for records,
+API examples and the reproducible update command.
+
+The standalone VDL2 command can use an explicit replacement text or JSON file:
+
+```sh
+datalink vdl2 capture.raw --stations-file /path/to/VDL2_Ground_Stations.txt
+```
+
+An explicitly requested file that cannot be read is an error. Both UTF-8 and the
+forum text's Latin-1 encoding are accepted. `station_name` is the short code, such
+as `LFBO`; `station_full_name` omits code, coordinate and frequency tokens.
+Coordinates use signed decimal degrees, with the source's coarse minute-scale
+precision. Missing coordinates are omitted, not guessed. Multi-site descriptions
+are flagged `station_ambiguous` and have no fabricated single location or code.
+Raw station addresses remain available for re-decoding with a corrected reference.
+The embedded JSON retains original labels and attribution.
 
 ## Sinks
 
-By default, decoded events are written to stdout as JSONL.
+Without `--output`, decoded events go to stdout as JSONL. For standalone VDL2,
+`--output PATH` selects a file instead. File sinks append by default and create
+missing files; existing recordings are not truncated. This also applies to VHF
+file output and merged-mode `output.jsonl`. A missing final newline is completed
+before adding records; this does not repair an already partial/corrupt JSON row.
+VDL2 records are flushed immediately.
+Diagnostics and `--stats` go to stderr. Add `--verbose` (`-v`) to mirror records:
+
+```sh
+datalink vdl2 'airspy://0?sample_rate=6M&center_freq=136.5M' \
+  --output vdl2.jsonl --verbose
+```
+
+Publication order is **file write/flush → Redis PUBLISH acknowledgement → stdout**
+when Redis is enabled. Console output therefore no longer leads successful broker
+acceptance. This does not guarantee that a subscriber, staging store or UI has
+already processed the record. File/stdout/Redis use the exact same serialized row.
+
+Redis failures reconnect when retries are enabled. The currently locked Redis
+client uses a 500 ms response timeout; exceeding it can trigger the configured
+retry wait (5 seconds by default), rather than prove the subscriber is slow.
+An acknowledgement delayed by at least 250 ms is reported on stderr. Ctrl-C can interrupt publication/reconnect
+waits; an uncertain delivery may be replayed and duplicated after reconnect.
+There is no deduplication or claim of exactly-once delivery. Setting
+`--redis-retry-interval 0` logs failures and continues without a delivery guarantee.
+A slow/unavailable broker can still hold up decoding; no background queue is
+introduced to conceal that backpressure. A blocked stdout can also slow decoding
+when verbose mirroring is explicitly enabled. Do not redirect/tee to the same path as `--output`, and do not use an IQ input
+file as the output path. Appending the beta layout to an older recording creates
+a mixed-layout file; use a fresh filename if the reader cannot accept both.
+Flush is
+not an `fsync` guarantee. Ctrl-C is retained during the raw/file/SDR VDL2 loop and
+acted on at a chunk boundary; USB shutdown still depends on the driver. The
+separate WAV loop has not gained interrupt handling here.
+
+Merged receiver sinks use TOML:
 
 ```toml
 [output]
-jsonl = "-"
+jsonl = "datalink.jsonl" # "-" selects stdout
+redis_url = "redis://localhost:6379" # optional
 ```
 
-Write to a file and optionally publish to Redis:
+JSONL and Redis use the same projected output. Redis topic selection still uses
+the decoded application: `datalink-acars`, `datalink-adsc`, `datalink-cpdlc`,
+`datalink-hfdl`, `datalink-sq`, `datalink-vdl2`, `datalink-x25`, `datalink-xid`,
+`datalink-unknown`.
 
-```toml
-[output]
-jsonl = "datalink.jsonl"
-redis_url = "redis://localhost:6379"
-```
+## Beta transition
 
-Redis topics are selected from decoded application type where possible, including:
-
-- `datalink-acars`
-- `datalink-adsc`
-- `datalink-cpdlc`
-- `datalink-hfdl`
-- `datalink-sq`
-- `datalink-vdl2`
-- `datalink-x25`
-- `datalink-xid`
-- `datalink-unknown`
+There is deliberately no version marker. Older recordings still contain their
+original envelopes; the internal legacy representations have not been removed.
+Readers must recognize the new protocol sibling layout instead of relying on
+`message.avlc`, `aircraft.icao24` or `receiver.channel_hz`. New output cannot be
+made compatible with an old strict reader merely by retaining the same topic.
+Capture-origin improvements in PR #31 remain separate from the explicit live
+system clock described above.

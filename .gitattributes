@@ -1,0 +1,2 @@
+# Preserve the upstream Latin-1/CRLF reference bytes used by the embedded JSON.
+VDL2_Ground_Stations.txt -text whitespace=cr-at-eol

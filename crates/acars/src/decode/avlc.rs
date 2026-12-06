@@ -40,6 +40,8 @@ pub enum AddrType {
     GroundStation,
     /// All-stations broadcast (type 7).
     AllStations,
+    /// Unsupported address category; do not infer an aircraft identity.
+    Unknown,
 }
 
 impl AddrType {
@@ -48,7 +50,7 @@ impl AddrType {
             1 => Self::Aircraft,
             4 | 5 => Self::GroundStation,
             7 => Self::AllStations,
-            _ => Self::Aircraft, // unknown: treat as aircraft for best-effort
+            _ => Self::Unknown,
         }
     }
 
@@ -577,6 +579,14 @@ fn crc16_ccitt(data: &[u8], init: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_address_categories_are_not_aircraft() {
+        for raw in [0, 2, 3, 6] {
+            assert_eq!(AddrType::from_bits(raw), AddrType::Unknown);
+            assert!(!AddrType::from_bits(raw).is_aircraft());
+        }
+    }
 
     #[test]
     fn crc16_zero_data() {

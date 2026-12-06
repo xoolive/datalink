@@ -59,6 +59,15 @@ datalink vdl2 airspy://0?center_freq=136.85M&sample_rate=6M
 datalink hfdl hackrf://0?center_freq=10M&sample_rate=8M
 ```
 
+For Airspy VDL2 reception, the default is manual gain `50` in sensitivity mode.
+The current Desperado driver maps the nominal 0–50 gain control to Airspy presets
+0–21; these values are not calibrated RF gain in dB. For example, `gain=35` selects
+preset 14, `gain=45` selects 18, and `gain=50` selects the maximum preset 21.
+Try higher values if needed, but compare decoded traffic rather than assuming
+maximum gain is best: strong nearby transmitters can overload the receiver.
+Antenna placement and aircraft-cabin attenuation can dominate reception.
+Bias tee defaults to off; only enable it when the antenna system needs DC power.
+
 Common parameters are `name`, `center_freq`/`freq`, `sample_rate`/`rate`, `channel`/`channels`, `format`/`iq_format`, `gain`, `bias_tee`, `amp_enable`/`rf_amp`, `rf_gain`, `lna_gain`/`if_gain`, `mixer_gain`, and `vga_gain`/`bb_gain`.
 
 !!! tip

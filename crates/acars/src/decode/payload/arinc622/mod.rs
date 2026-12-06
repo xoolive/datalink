@@ -128,7 +128,9 @@ pub enum Payload {
 }
 
 /// Raw envelope read with Deku. It mirrors the wire layout:
-/// `/` ATSU `.` IMI `.` registration payload_hex+crc.
+/// `/` ATSU `.` IMI registration payload_hex+crc, where the registration is a
+/// seven-character field padded on the left with dots (`.9V-SNB`, or
+/// `B-18778` with no dot at all).
 #[derive(Debug, DekuRead, PartialEq, Eq)]
 struct RawMessage {
     #[deku(reader = "read_slash(deku::reader)")]
@@ -137,8 +139,6 @@ struct RawMessage {
     atsu_address: String,
     #[deku(reader = "read_imi(deku::reader)")]
     imi: Imi,
-    #[deku(reader = "read_dot(deku::reader)")]
-    _dot: (),
     #[deku(reader = "read_tail(deku::reader)")]
     tail: Tail,
 }
@@ -161,13 +161,6 @@ fn read_slash<R: Read + Seek>(reader: &mut Reader<R>) -> Result<(), DekuError> {
         _ => Err(DekuError::Parse(
             "ARINC 622 envelope must start with '/'".into(),
         )),
-    }
-}
-
-fn read_dot<R: Read + Seek>(reader: &mut Reader<R>) -> Result<(), DekuError> {
-    match read_one(reader)? {
-        b'.' => Ok(()),
-        _ => Err(DekuError::Parse("expected '.' separator".into())),
     }
 }
 
@@ -210,7 +203,32 @@ fn read_tail<R: Read + Seek>(reader: &mut Reader<R>) -> Result<Tail, DekuError> 
     split_registration_and_payload(&tail).map_err(|e| DekuError::Parse(e.to_string().into()))
 }
 
+/// The seven-character registration field (dots as left padding), then the
+/// hex payload; else, after one dot, the registration found by
+/// `split_dotted_registration`.
 fn split_registration_and_payload(tail: &str) -> Result<Tail, Arinc622Error> {
+    const FIELD: usize = 7;
+    if tail.len() >= FIELD + 4 && tail.is_char_boundary(FIELD) {
+        let (field, rest) = tail.split_at(FIELD);
+        let registration = field.trim_start_matches('.');
+        if !registration.is_empty()
+            && !registration.contains('.')
+            && rest.len().is_multiple_of(2)
+            && rest.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Ok(Tail {
+                registration: registration.to_string(),
+                payload_hex_full: rest.to_string(),
+            });
+        }
+    }
+    match tail.strip_prefix('.') {
+        Some(dotted) => split_dotted_registration(dotted),
+        None => Err(Arinc622Error::MissingHexPayload),
+    }
+}
+
+fn split_dotted_registration(tail: &str) -> Result<Tail, Arinc622Error> {
     // Disconnect/control messages may carry only a CRC after registration,
     // while short CPDLC messages can be 3 payload bytes plus 2 CRC bytes. Keep
     // preferring six-character registrations so hex-looking tails like JA797A
@@ -430,5 +448,20 @@ mod tests {
             Payload::Cpdlc(cpdlc) => assert_eq!(cpdlc.payload_hex, "203A3AA8E5C1A932"),
             other => panic!("expected Cpdlc, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn seven_character_registration_fills_the_field_without_a_dot() {
+        let msg = parse_with_direction(
+            "/OAKODYA.AT1B-1877824C9CC2840A857",
+            MessageDirection::Unknown,
+        )
+        .expect("seven-character registration");
+        assert_eq!(msg.registration, "B-18778");
+        assert!(
+            matches!(msg.payload, Payload::Cpdlc(_)),
+            "{:?}",
+            msg.payload
+        );
     }
 }

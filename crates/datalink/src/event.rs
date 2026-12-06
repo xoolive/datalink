@@ -141,13 +141,24 @@ pub struct SourceMetadata {
     pub format: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ReceiverMetadata {
     /// Bearer decoded by this receiver pipeline.
     pub bearer: Bearer,
     /// Channel center frequency in Hz for channelized I/Q receivers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_hz: Option<u32>,
+    /// Demodulator signal and noise estimates in dBFS, not calibrated dBm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_dbfs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_dbfs: Option<f32>,
+    /// Estimated frequency offset in Hz relative to the configured channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freq_offset_hz: Option<f32>,
+    /// Clock provenance: live host system observation or existing file sample clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_source: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]

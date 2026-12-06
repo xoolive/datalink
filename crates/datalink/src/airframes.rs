@@ -5,8 +5,6 @@
 //! envelope, and reuses the ACARS payload dispatcher when an event contains
 //! label/text application data.
 
-use acars::decode::acars::{decode_acars_text_payload, MessageDirection};
-use acars::decode::payload::AcarsAppPayload;
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use http::Uri;
@@ -14,10 +12,7 @@ use serde::Serialize;
 use std::str::FromStr;
 use thiserror::Error;
 
-use crate::event::{
-    AirframesAddr, AirframesAddrType, AirframesMessage, AirframesPayload, DecodedEvent,
-    ProtocolMessage, ReceiverMetadata, SourceClass, SourceMetadata,
-};
+use crate::event::{AirframesPayload, DecodedEvent, SourceClass, SourceMetadata};
 use crate::merged::{OutputConfig, OutputSink, SourceConfig};
 
 const DEFAULT_AIRFRAMES_WS: &str = "wss://ws.airframes.io/socket.io/?EIO=4&transport=websocket";
@@ -165,25 +160,90 @@ pub(crate) async fn run_config_source(
     run_source(&airframes, SourceMetadata::try_from(source)?, output).await
 }
 
+/// Waits before reconnecting: doubles from `RECONNECT_MIN` up to
+/// `RECONNECT_MAX`, and starts again from the minimum once a session has
+/// lasted `STABLE_SESSION`.
+const RECONNECT_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+const RECONNECT_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+const STABLE_SESSION: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Why a websocket session ended.
+enum SessionEnd {
+    /// The connection failed or was closed (reset by peer, handshake,
+    /// end of stream): connect again.
+    Disconnected(anyhow::Error),
+    /// Writing the output failed: give up.
+    Output(anyhow::Error),
+}
+
+/// Runs the Airframes websocket, reconnecting whenever the connection
+/// drops; only output failures end it.
 async fn run_source(
     source: &Source,
     source_meta: SourceMetadata,
     output: &mut OutputSink,
 ) -> anyhow::Result<()> {
+    let mut delay = RECONNECT_MIN;
+    loop {
+        let started = std::time::Instant::now();
+        match run_session(source, &source_meta, output).await {
+            SessionEnd::Output(error) => return Err(error),
+            SessionEnd::Disconnected(error) => {
+                if started.elapsed() >= STABLE_SESSION {
+                    delay = RECONNECT_MIN;
+                }
+                eprintln!(
+                    "{}: {error:#}; reconnecting in {}s",
+                    source.label(),
+                    delay.as_secs()
+                );
+                // Keep what was received so far on disk meanwhile.
+                output.flush()?;
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(RECONNECT_MAX);
+            }
+        }
+    }
+}
+
+/// One websocket connection, from the handshake until it ends.
+async fn run_session(
+    source: &Source,
+    source_meta: &SourceMetadata,
+    output: &mut OutputSink,
+) -> SessionEnd {
+    use tokio_tungstenite::tungstenite::Message;
+    macro_rules! net {
+        ($e:expr) => {
+            match $e {
+                Ok(value) => value,
+                Err(error) => return SessionEnd::Disconnected(error.into()),
+            }
+        };
+    }
+    macro_rules! out {
+        ($e:expr) => {
+            match $e {
+                Ok(value) => value,
+                Err(error) => return SessionEnd::Output(error.into()),
+            }
+        };
+    }
+
     let selected_events = source.events.clone();
     let capture_all = selected_events.iter().any(|event| event == "*");
-    let mut request =
+    let mut request = net!(
         tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
             source.websocket.as_str(),
-        )?;
+        )
+    );
     request.headers_mut().insert(
         "Origin",
         tokio_tungstenite::tungstenite::http::HeaderValue::from_static("https://app.airframes.io"),
     );
-    let mut ws = websocket_connect(&source.websocket, request).await?;
+    let mut ws = net!(websocket_connect(&source.websocket, request).await);
     while let Some(message) = ws.next().await {
-        let message = message?;
-        if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+        if let Message::Text(text) = net!(message) {
             if text.starts_with('0') {
                 break;
             }
@@ -193,21 +253,15 @@ async fn run_source(
     let auth = AirframesAuth {
         token: source.token.as_deref().unwrap_or(""),
     };
-    ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        format!("40{}", serde_json::to_string(&auth)?).into(),
-    ))
-    .await?;
+    let auth = out!(serde_json::to_string(&auth));
+    net!(ws.send(Message::Text(format!("40{auth}").into())).await);
 
     while let Some(message) = ws.next().await {
-        let message = message?;
-        match message {
-            tokio_tungstenite::tungstenite::Message::Text(text) => {
+        match net!(message) {
+            Message::Text(text) => {
                 for packet in text.split('\u{1e}') {
                     if packet == "2" {
-                        ws.send(tokio_tungstenite::tungstenite::Message::Text(
-                            "3".to_string().into(),
-                        ))
-                        .await?;
+                        net!(ws.send(Message::Text("3".to_string().into())).await);
                         continue;
                     }
                     let Some((event, payload)) = parse_socketio_event(packet) else {
@@ -216,19 +270,22 @@ async fn run_source(
                     if !capture_all && !selected_events.iter().any(|wanted| wanted == &event) {
                         continue;
                     }
-                    let decoded = normalize_payload(source_meta.clone(), &event, payload)?;
-                    output.emit(decoded).await?;
+                    let decoded = out!(normalize_payload(source_meta.clone(), &event, payload));
+                    out!(output.emit(decoded).await);
                 }
             }
-            tokio_tungstenite::tungstenite::Message::Ping(payload) => {
-                ws.send(tokio_tungstenite::tungstenite::Message::Pong(payload))
-                    .await?;
+            Message::Ping(payload) => {
+                net!(ws.send(Message::Pong(payload)).await);
             }
-            tokio_tungstenite::tungstenite::Message::Close(_) => break,
+            Message::Close(frame) => {
+                return SessionEnd::Disconnected(anyhow::anyhow!(
+                    "closed by the server ({frame:?})"
+                ));
+            }
             _ => {}
         }
     }
-    Ok(())
+    SessionEnd::Disconnected(anyhow::anyhow!("connection ended"))
 }
 
 /// Convert one upstream Airframes event payload into the common decoded-event envelope.
@@ -237,198 +294,14 @@ pub(crate) fn normalize_payload(
     event: &str,
     payload: AirframesPayload,
 ) -> anyhow::Result<DecodedEvent> {
-    let bearer = payload.source_type;
-
-    let app = if event == "message" {
-        payload.text.as_deref().map(|text| {
-            let normalized_text = normalize_arinc622_text(text).unwrap_or_else(|| text.to_string());
-            let direction = infer_airframes_direction(
-                payload.label.as_deref().unwrap_or(""),
-                payload.link_direction.as_deref(),
-            );
-            decode_acars_text_payload(
-                payload.label.as_deref().unwrap_or(""),
-                None,
-                &normalized_text,
-                direction,
-            )
-        })
-    } else {
-        None
-    };
-
-    let timestamp = payload.timestamp.or(payload.created_at);
-    let raw_kinematics = payload.kinematics();
-    let app_kinematics = app.as_ref().and_then(|app| {
-        use acars::decode::compact::ExtractKinematics;
-        app.kinematics()
-    });
-    let kinematics = match (raw_kinematics, app_kinematics) {
-        (Some(raw), Some(app)) => Some(raw.merge(app)),
-        (Some(raw), None) => Some(raw),
-        (None, Some(app)) => Some(app),
-        (None, None) => None,
-    };
-    let (src, dst) = normalize_airframes_addrs(&payload, app.as_ref());
-    let af_msg = AirframesMessage {
-        payload,
-        src,
-        dst,
-        app,
-    };
-    let pmsg = ProtocolMessage::Airframes(Box::new(af_msg));
-
-    Ok(DecodedEvent {
-        event: "message".to_string(),
-        timestamp,
-        bearer,
-        source,
-        receiver: None::<ReceiverMetadata>,
-        aircraft: crate::merged::aircraft_summary(&pmsg),
-        kinematics,
-        raw_frame_hex: None,
-        message: pmsg,
-    })
+    Ok(datalink::normalize::normalize_airframes(
+        source, event, payload,
+    ))
 }
 
 fn parse_socketio_event(packet: &str) -> Option<(String, AirframesPayload)> {
     let json = packet.strip_prefix("42")?;
     serde_json::from_str(json).ok()
-}
-
-fn normalize_airframes_addrs(
-    payload: &AirframesPayload,
-    app: Option<&AcarsAppPayload>,
-) -> (Option<AirframesAddr>, Option<AirframesAddr>) {
-    let from = payload.from_hex.as_deref().and_then(normalize_hex_addr);
-    let to = payload.to_hex.as_deref().and_then(normalize_hex_addr);
-    let aircraft_icao = payload
-        .airframe
-        .as_ref()
-        .and_then(|a| a.icao.as_deref())
-        .and_then(normalize_hex_addr);
-    let is_squitter =
-        matches!(app, Some(AcarsAppPayload::Squitter(_))) || payload.label.as_deref() == Some("SQ");
-
-    let mut src_type = AirframesAddrType::Unknown;
-    let mut dst_type = AirframesAddrType::Unknown;
-
-    if is_squitter {
-        if from.is_some() {
-            src_type = AirframesAddrType::GroundStation;
-        }
-    } else if let Some(aircraft_icao) = aircraft_icao.as_deref() {
-        if from.as_deref() == Some(aircraft_icao) {
-            src_type = AirframesAddrType::Aircraft;
-            if to.is_some() {
-                dst_type = AirframesAddrType::GroundStation;
-            }
-        } else if to.as_deref() == Some(aircraft_icao) {
-            dst_type = AirframesAddrType::Aircraft;
-            if from.is_some() {
-                src_type = AirframesAddrType::GroundStation;
-            }
-        }
-    }
-
-    if src_type == AirframesAddrType::Unknown && dst_type == AirframesAddrType::Unknown {
-        match payload.link_direction.as_deref() {
-            Some("downlink") => {
-                if from.is_some() {
-                    src_type = AirframesAddrType::Aircraft;
-                }
-                if to.is_some() {
-                    dst_type = AirframesAddrType::GroundStation;
-                }
-            }
-            Some("uplink") => {
-                if from.is_some() {
-                    src_type = AirframesAddrType::GroundStation;
-                }
-                if to.is_some() {
-                    dst_type = AirframesAddrType::Aircraft;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    (
-        from.map(|icao24| AirframesAddr {
-            icao24,
-            addr_type: src_type,
-        }),
-        to.map(|icao24| AirframesAddr {
-            icao24,
-            addr_type: dst_type,
-        }),
-    )
-}
-
-fn normalize_hex_addr(value: &str) -> Option<String> {
-    let value = value
-        .trim()
-        .trim_start_matches("0x")
-        .trim_start_matches("0X");
-    (value.len() == 6 && value.chars().all(|c| c.is_ascii_hexdigit()))
-        .then(|| value.to_ascii_lowercase())
-}
-
-/// Extract the best available aircraft ICAO24 address from an Airframes message.
-pub(crate) fn extract_airframes_aircraft(msg: &AirframesMessage) -> Option<String> {
-    msg.payload
-        .airframe
-        .as_ref()
-        .and_then(|a| a.icao.as_deref())
-        .and_then(normalize_hex_addr)
-        .or_else(|| {
-            msg.src
-                .as_ref()
-                .into_iter()
-                .chain(msg.dst.as_ref())
-                .find(|addr| addr.addr_type == AirframesAddrType::Aircraft)
-                .map(|addr| addr.icao24.clone())
-        })
-}
-
-/// Extract the best available aircraft registration from an Airframes row.
-pub(crate) fn extract_airframes_registration(row: &AirframesPayload) -> Option<String> {
-    row.tail
-        .as_deref()
-        .or_else(|| row.airframe.as_ref().and_then(|a| a.tail.as_deref()))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-fn normalize_arinc622_text(text: &str) -> Option<String> {
-    if text.starts_with('/') {
-        return has_arinc622_imi(text).then(|| text.to_string());
-    }
-    for token in text.split_whitespace().rev() {
-        if has_arinc622_imi(token) {
-            return Some(format!("/{token}"));
-        }
-    }
-    None
-}
-
-fn has_arinc622_imi(text: &str) -> bool {
-    [".AT1.", ".CR1.", ".CC1.", ".DR1.", ".ADS."]
-        .iter()
-        .any(|needle| text.contains(needle))
-}
-
-fn infer_airframes_direction(label: &str, link_direction: Option<&str>) -> MessageDirection {
-    match label {
-        "AA" => MessageDirection::GroundToAir,
-        "BA" => MessageDirection::AirToGround,
-        _ => match link_direction {
-            Some("uplink") => MessageDirection::GroundToAir,
-            Some("downlink") => MessageDirection::AirToGround,
-            _ => MessageDirection::Unknown,
-        },
-    }
 }
 
 async fn websocket_connect(
@@ -510,6 +383,7 @@ async fn websocket_connect(
 mod tests {
     use super::*;
     use crate::event::Bearer;
+    use crate::event::{AirframesAddrType, ProtocolMessage};
 
     #[test]
     fn parse_airframes_url() {

@@ -18,6 +18,28 @@ pub(crate) fn expanduser(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// Open JSONL output without truncating existing recordings.
+///
+/// Complete an unterminated last line before subsequent records. This preserves
+/// every existing byte; it does not repair an already partial/corrupt JSON row.
+pub(crate) fn append_jsonl(path: &str) -> std::io::Result<std::io::BufWriter<std::fs::File>> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(expanduser(path))?;
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            file.write_all(b"\n")?;
+        }
+    }
+    Ok(std::io::BufWriter::new(file))
+}
+
 /// Format bytes as uppercase hexadecimal for JSON output.
 pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -164,9 +186,11 @@ fn acars_redis_topic(app: &acars::decode::payload::AcarsAppPayload) -> &'static 
 
 /// Minimal Redis pub/sub publisher with optional retry-on-failure behaviour.
 pub(crate) struct RedisPublisher {
+    client: redis::Client,
     connection: redis::aio::MultiplexedConnection,
     retry_interval: Duration,
     log_prefix: &'static str,
+    interrupted: bool,
 }
 
 impl RedisPublisher {
@@ -184,33 +208,80 @@ impl RedisPublisher {
         let client = redis::Client::open(url)?;
         let connection = client.get_multiplexed_async_connection().await?;
         Ok(Self {
+            client,
             connection,
             retry_interval: Duration::from_secs(retry_interval_secs),
             log_prefix,
+            interrupted: false,
         })
     }
 
-    /// Publish one payload to a topic, retrying after reconnect when configured.
-    pub(crate) async fn publish(&mut self, topic: &str, payload: &str) {
+    /// Await Redis acceptance before console output. An uncertain delivery may
+    /// be replayed after reconnect; this is not deduplication/exactly-once delivery.
+    /// False means retry was disabled or publication was interrupted.
+    pub(crate) async fn publish(&mut self, topic: &str, payload: &str) -> bool {
         use redis::AsyncCommands;
+        if self.interrupted {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        let shutdown = tokio::signal::ctrl_c();
+        tokio::pin!(shutdown);
+        let mut reconnect = false;
         loop {
-            let result: redis::RedisResult<()> = self.connection.publish(topic, payload).await;
+            if reconnect {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => {
+                        eprintln!("{}: Redis retry interrupted; last delivery is uncertain", self.log_prefix);
+                        self.interrupted = true;
+                        return false;
+                    },
+                    _ = tokio::time::sleep(self.retry_interval) => {}
+                }
+                let connection = tokio::select! {
+                    biased;
+                    _ = &mut shutdown => { self.interrupted = true; return false; },
+                    result = self.client.get_multiplexed_async_connection() => result,
+                };
+                match connection {
+                    Ok(connection) => self.connection = connection,
+                    Err(error) => {
+                        eprintln!("{}: Redis reconnect failed: {error}", self.log_prefix);
+                        continue;
+                    }
+                }
+            }
+            let result: redis::RedisResult<i64> = tokio::select! {
+                biased;
+                _ = &mut shutdown => {
+                    eprintln!("{}: Redis publish interrupted; last delivery is uncertain", self.log_prefix);
+                    self.interrupted = true;
+                    return false;
+                },
+                result = self.connection.publish(topic, payload) => result,
+            };
             match result {
-                Ok(()) => return,
+                Ok(_) => {
+                    if started.elapsed() >= Duration::from_millis(250) {
+                        eprintln!(
+                            "{}: Redis acknowledgement for {topic} took {:.3}s",
+                            self.log_prefix,
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
+                    return true;
+                }
                 Err(err) if self.retry_interval.is_zero() => {
                     eprintln!(
                         "{}: Redis publish to {topic} failed: {err}",
                         self.log_prefix
                     );
-                    return;
+                    return false;
                 }
                 Err(err) => {
-                    eprintln!(
-                        "{}: Redis publish to {topic} failed: {err}; retrying in {}s",
-                        self.log_prefix,
-                        self.retry_interval.as_secs()
-                    );
-                    tokio::time::sleep(self.retry_interval).await;
+                    eprintln!("{}: Redis publish to {topic} failed: {err}; reconnecting in {}s (delivery uncertain; retry may duplicate)", self.log_prefix, self.retry_interval.as_secs());
+                    reconnect = true;
                 }
             }
         }
@@ -218,8 +289,101 @@ impl RedisPublisher {
 }
 
 #[cfg(test)]
+pub(crate) mod redis_test_support {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    pub async fn command(
+        reader: &mut tokio::io::BufReader<tokio::net::TcpStream>,
+    ) -> std::io::Result<Option<Vec<String>>> {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await? == 0 {
+            return Ok(None);
+        }
+        let count: usize = line.trim().strip_prefix('*').unwrap().parse().unwrap();
+        let mut args = Vec::new();
+        for _ in 0..count {
+            line.clear();
+            reader.read_line(&mut line).await?;
+            let len: usize = line.trim().strip_prefix('$').unwrap().parse().unwrap();
+            let mut bytes = vec![0; len + 2];
+            reader.read_exact(&mut bytes).await?;
+            args.push(String::from_utf8(bytes[..len].to_vec()).unwrap());
+        }
+        Ok(Some(args))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn redis_reconnects_before_retrying_an_uncertain_publish() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut payloads = Vec::new();
+            for attempt in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = tokio::io::BufReader::new(socket);
+                while let Some(args) = redis_test_support::command(&mut reader).await.unwrap() {
+                    if args[0].eq_ignore_ascii_case("PUBLISH") {
+                        payloads.push(args[2].clone());
+                        if attempt == 1 {
+                            reader.get_mut().write_all(b":1\r\n").await.unwrap();
+                        }
+                        break; // First connection is deliberately lost without an ACK.
+                    }
+                    reader.get_mut().write_all(b"+OK\r\n").await.unwrap();
+                }
+            }
+            payloads
+        });
+        let mut publisher = RedisPublisher::connect(&url, 1).await.unwrap();
+        let published = tokio::time::timeout(
+            Duration::from_secs(4),
+            publisher.publish("test", "same-frame"),
+        )
+        .await
+        .unwrap();
+        assert!(published);
+        assert_eq!(server.await.unwrap(), vec!["same-frame", "same-frame"]);
+    }
+
+    #[test]
+    fn jsonl_output_appends_across_runs_and_separates_existing_last_line() {
+        use std::io::Write;
+        for (index, prefix) in ["", "{\"old\":true}\n", "{\"old\":true}"]
+            .iter()
+            .enumerate()
+        {
+            let path = std::env::temp_dir().join(format!(
+                "datalink-append-{}-{}-{index}.jsonl",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            if !prefix.is_empty() {
+                std::fs::write(&path, prefix).unwrap();
+            }
+            for run in [1, 2] {
+                let mut writer = append_jsonl(path.to_str().unwrap()).unwrap();
+                writeln!(writer, "{{\"run\":{run}}}").unwrap();
+                writer.flush().unwrap();
+                let saved = std::fs::read_to_string(&path).unwrap();
+                assert!(saved.starts_with(prefix));
+                let rows: Vec<serde_json::Value> = saved
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(rows.len(), run + usize::from(!prefix.is_empty()));
+                assert_eq!(rows.last().unwrap()["run"], run);
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+    }
 
     #[test]
     fn infers_gqrx_capture_params() {

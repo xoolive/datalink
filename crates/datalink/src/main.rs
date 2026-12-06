@@ -140,7 +140,13 @@ fn run_decode(command: DecodeCommand) -> anyhow::Result<()> {
                 raw_frame_hex: Some(hex.clone()),
                 message: pmsg,
             };
-            println!("{}", serde_json::to_string_pretty(&event)?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&datalink::wire::to_value(
+                    &event,
+                    datalink::wire::default_stations()
+                )?)?
+            );
         }
         DecodeCommand::Avlc { hex } => {
             let bytes = hex::decode(hex.trim())?;
@@ -164,7 +170,13 @@ fn run_decode(command: DecodeCommand) -> anyhow::Result<()> {
                 raw_frame_hex: Some(hex.clone()),
                 message: pmsg,
             };
-            println!("{}", serde_json::to_string_pretty(&event)?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&datalink::wire::to_value(
+                    &event,
+                    datalink::wire::default_stations()
+                )?)?
+            );
         }
         DecodeCommand::Arinc622 { text, direction } => {
             let message =
@@ -214,6 +226,12 @@ fn print_app_event(app: acars::decode::payload::AcarsAppPayload) -> anyhow::Resu
         raw_frame_hex: None,
         message: pmsg,
     };
-    println!("{}", serde_json::to_string_pretty(&event)?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&datalink::wire::to_value(
+            &event,
+            datalink::wire::default_stations()
+        )?)?
+    );
     Ok(())
 }

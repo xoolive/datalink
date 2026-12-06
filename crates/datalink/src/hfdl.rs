@@ -321,13 +321,13 @@ async fn decode_mode(options: &Options) -> anyhow::Result<()> {
     };
 
     for parsed in collect_decoded_pdus(options, &source_meta, Bearer::Hfdl).await? {
-        let line = serde_json::to_string(&parsed)?;
-        println!("{line}");
+        let line = datalink::wire::to_json(&parsed, None)?;
         if let Some(redis) = redis.as_mut() {
             redis
                 .publish(redis_topic_for_record(&parsed.message), &line)
                 .await;
         }
+        println!("{line}");
     }
     Ok(())
 }
@@ -404,6 +404,7 @@ fn event_from_candidate(
         receiver: Some(ReceiverMetadata {
             bearer: receiver_bearer,
             channel_hz: Some((channel_khz * 1000.0).round() as u32),
+            ..ReceiverMetadata::default()
         }),
         aircraft: crate::merged::aircraft_summary(&pmsg),
         kinematics: pmsg.kinematics(),
