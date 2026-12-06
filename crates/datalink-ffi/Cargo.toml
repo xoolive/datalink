@@ -19,9 +19,11 @@ required-features = ["bindgen"]
 
 [features]
 bindgen = ["uniffi/cli"]
+# A receiver owning an SDR (RTL-SDR, Airspy): ACARS and VDL2 from I/Q.
+sdr = ["datalink/receiver", "dep:desperado", "dep:tokio", "dep:futures"]
 
 [dependencies]
-# No CLI: no tokio, no websocket, no SDR. The ARINC 622 decoders need rasn and flate2.
+# No CLI: no websocket; tokio and an SDR only with `sdr`. The ARINC 622 decoders need rasn and flate2.
 datalink = { path = "../datalink", default-features = false }
 acars = { path = "../acars", default-features = false, features = ["rasn", "flate2"] }
 hex.workspace = true
@@ -29,3 +31,10 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uniffi = "0.33"
+desperado = { workspace = true, optional = true, features = ["rtlsdr", "airspy", "spectrum"] }
+futures = { version = "0.3", optional = true }
+tokio = { version = "1", optional = true, features = ["rt"] }
+
+[[example]]
+name = "live"
+required-features = ["sdr"]

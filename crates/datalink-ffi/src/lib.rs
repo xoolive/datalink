@@ -10,6 +10,9 @@ use serde::Serialize;
 
 uniffi::setup_scaffolding!();
 
+#[cfg(feature = "sdr")]
+pub mod receiver;
+
 const MAX_INPUT_LENGTH: usize = 256 * 1024;
 
 /// Why a call failed.
@@ -89,7 +92,9 @@ pub fn decode_arinc622(text: String, direction: String) -> Result<String, Datali
 
 /// Runs a decoder, turning a panic into an error: a malformed message must
 /// not bring the application down.
-fn guarded<T>(f: impl FnOnce() -> Result<T, DatalinkError> + std::panic::UnwindSafe) -> Result<T, DatalinkError> {
+fn guarded<T>(
+    f: impl FnOnce() -> Result<T, DatalinkError> + std::panic::UnwindSafe,
+) -> Result<T, DatalinkError> {
     std::panic::catch_unwind(f).unwrap_or_else(|panic| {
         let message = panic
             .downcast_ref::<&str>()
@@ -101,7 +106,8 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, DatalinkError> + std::panic::UnwindS
 }
 
 fn to_json<T: Serialize>(value: &T) -> Result<String, DatalinkError> {
-    serde_json::to_string(value).map_err(|error| DatalinkError::Internal(format!("serialisation failed: {error}")))
+    serde_json::to_string(value)
+        .map_err(|error| DatalinkError::Internal(format!("serialisation failed: {error}")))
 }
 
 fn checked<'a>(input: &'a str, label: &str) -> Result<&'a str, DatalinkError> {
@@ -110,7 +116,9 @@ fn checked<'a>(input: &'a str, label: &str) -> Result<&'a str, DatalinkError> {
         return Err(DatalinkError::Input(format!("{label} must not be empty")));
     }
     if input.len() > MAX_INPUT_LENGTH {
-        return Err(DatalinkError::Input(format!("{label} exceeds {MAX_INPUT_LENGTH} bytes")));
+        return Err(DatalinkError::Input(format!(
+            "{label} exceeds {MAX_INPUT_LENGTH} bytes"
+        )));
     }
     Ok(input)
 }
@@ -141,8 +149,17 @@ mod tests {
 
     #[test]
     fn bad_input_is_an_error() {
-        assert!(matches!(airframes_event("message".into(), "".into(), None), Err(DatalinkError::Input(_))));
-        assert!(matches!(airframes_event("message".into(), "[1,".into(), None), Err(DatalinkError::Input(_))));
-        assert!(matches!(decode_acars("zz".into(), "uplink".into()), Err(DatalinkError::Input(_))));
+        assert!(matches!(
+            airframes_event("message".into(), "".into(), None),
+            Err(DatalinkError::Input(_))
+        ));
+        assert!(matches!(
+            airframes_event("message".into(), "[1,".into(), None),
+            Err(DatalinkError::Input(_))
+        ));
+        assert!(matches!(
+            decode_acars("zz".into(), "uplink".into()),
+            Err(DatalinkError::Input(_))
+        ));
     }
 }
