@@ -24,7 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 desperado = { workspace = true, optional = true }
-rasn = { version = "0.28", optional = true }
+rasn = { version = "0.30", optional = true }
 rasn-atn-cpdlc = { version = "0.28", optional = true }
 
 [dev-dependencies]
