@@ -278,7 +278,9 @@ async fn run_session(
                 net!(ws.send(Message::Pong(payload)).await);
             }
             Message::Close(frame) => {
-                return SessionEnd::Disconnected(anyhow::anyhow!("closed by the server ({frame:?})"));
+                return SessionEnd::Disconnected(anyhow::anyhow!(
+                    "closed by the server ({frame:?})"
+                ));
             }
             _ => {}
         }
@@ -286,27 +288,21 @@ async fn run_session(
     SessionEnd::Disconnected(anyhow::anyhow!("connection ended"))
 }
 
-
 /// Convert one upstream Airframes event payload into the common decoded-event envelope.
 pub(crate) fn normalize_payload(
     source: SourceMetadata,
     event: &str,
     payload: AirframesPayload,
 ) -> anyhow::Result<DecodedEvent> {
-    Ok(datalink::normalize::normalize_airframes(source, event, payload))
+    Ok(datalink::normalize::normalize_airframes(
+        source, event, payload,
+    ))
 }
 
 fn parse_socketio_event(packet: &str) -> Option<(String, AirframesPayload)> {
     let json = packet.strip_prefix("42")?;
     serde_json::from_str(json).ok()
 }
-
-
-
-
-
-
-
 
 async fn websocket_connect(
     url: &str,
@@ -386,8 +382,8 @@ async fn websocket_connect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{AirframesAddrType, ProtocolMessage};
     use crate::event::Bearer;
+    use crate::event::{AirframesAddrType, ProtocolMessage};
 
     #[test]
     fn parse_airframes_url() {

@@ -452,10 +452,16 @@ mod tests {
 
     #[test]
     fn seven_character_registration_fills_the_field_without_a_dot() {
-        let msg = parse_with_direction("/OAKODYA.AT1B-1877824C9CC2840A857", MessageDirection::Unknown)
-            .expect("seven-character registration");
+        let msg = parse_with_direction(
+            "/OAKODYA.AT1B-1877824C9CC2840A857",
+            MessageDirection::Unknown,
+        )
+        .expect("seven-character registration");
         assert_eq!(msg.registration, "B-18778");
-        assert!(matches!(msg.payload, Payload::Cpdlc(_)), "{:?}", msg.payload);
+        assert!(
+            matches!(msg.payload, Payload::Cpdlc(_)),
+            "{:?}",
+            msg.payload
+        );
     }
-
 }

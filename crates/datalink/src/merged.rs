@@ -744,7 +744,6 @@ fn default_vdl2_channels() -> Vec<u32> {
     (0..17).map(|i| 136_600_000_u32 + i * 25_000).collect()
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

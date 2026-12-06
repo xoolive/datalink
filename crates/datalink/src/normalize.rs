@@ -297,7 +297,11 @@ const ARINC622_IMIS: [&str; 6] = ["AT1", "CR1", "CC1", "DR1", "ADS", "DIS"];
 /// go to the aircraft: CPDLC and ADS-C contract requests; BA and B6 come
 /// from it), or the label carried in a SATCOM text (`- #MD/A6 …` under label
 /// H1), else Airframes' link direction.
-fn infer_airframes_direction(label: &str, link_direction: Option<&str>, text: &str) -> MessageDirection {
+fn infer_airframes_direction(
+    label: &str,
+    link_direction: Option<&str>,
+    text: &str,
+) -> MessageDirection {
     let carried = text
         .split_whitespace()
         .find(|word| word.starts_with('#'))
@@ -332,7 +336,11 @@ mod tests {
         );
         assert_eq!(normalize_arinc622_text("POSA1N50474E  6299,MAT-03"), None);
         assert!(matches!(
-            super::infer_airframes_direction("H1", None, "- #MD/A6 OAKODYA.ADS.N8777Q0805140A2834A1"),
+            super::infer_airframes_direction(
+                "H1",
+                None,
+                "- #MD/A6 OAKODYA.ADS.N8777Q0805140A2834A1"
+            ),
             acars::decode::acars::MessageDirection::GroundToAir
         ));
         assert_eq!(
@@ -340,7 +348,8 @@ mod tests {
             Some("/OAKODYA.ADS.N8777Q0805140A2834A1")
         );
         assert_eq!(
-            normalize_arinc622_text("L63ABR0025/FUKJJYA.ADSB-1780307120A8B41030946-DA941F").as_deref(),
+            normalize_arinc622_text("L63ABR0025/FUKJJYA.ADSB-1780307120A8B41030946-DA941F")
+                .as_deref(),
             Some("/FUKJJYA.ADSB-1780307120A8B41030946DA941F")
         );
     }
