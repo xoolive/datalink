@@ -20,7 +20,7 @@ need the original text file or a particular working directory.
 }
 ```
 
-The bundled source contains 2,520 records. 1,103 have a direct, unambiguous
+The bundled source contains 2,522 records. 1,103 have a direct, unambiguous
 coordinate pair; 29 multi-site descriptions are marked `ambiguous`. Absent values
 are omitted. No coordinates are geocoded, guessed, or copied between station
 addresses. Source coordinates have minute-scale precision and are approximate;

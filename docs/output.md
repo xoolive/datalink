@@ -140,7 +140,7 @@ not imply uniform address types or new protocol support.
 ## Station-name enrichment
 
 The default reference is embedded as
-`crates/datalink/data/vdl2_stations.json`: 2,520 records, with source provenance and
+`crates/datalink/data/vdl2_stations.json`: 2,522 records, with source provenance and
 approximate coordinates where the reference supplies an unambiguous pair. No
 working-directory lookup or separate file is needed. The public library API
 `datalink::stations::{lookup, default_stations, STATIONS_JSON}` is available even

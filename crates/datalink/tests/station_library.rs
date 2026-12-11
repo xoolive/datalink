@@ -22,6 +22,18 @@ fn public_station_json_and_lookup_are_available_without_cli() {
 }
 
 #[test]
+fn december_station_notices_are_in_the_embedded_lookup() {
+    let valle = lookup("12369A").unwrap();
+    assert_eq!(valle.label, "VLE-NONE Valle 136.100");
+    assert_eq!(valle.latitude, None);
+
+    let tirana = lookup("129B7A").unwrap();
+    assert_eq!(tirana.short_name.as_deref(), Some("LATI"));
+    assert_eq!(tirana.label, "LATI Tirana Intl Albania 136.725");
+    assert_eq!(tirana.longitude, None);
+}
+
+#[test]
 fn embedded_records_round_trip_as_a_clean_json_map() {
     let original = default_stations();
     let json = serde_json::to_vec(original).unwrap();

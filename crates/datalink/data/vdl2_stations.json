@@ -3,7 +3,7 @@
     "reference_file": "VDL2_Ground_Stations.txt",
     "url": "https://acars-vdl2.groups.io/g/main/files/VDL2_Ground_Stations.txt",
     "maintainer": "Sergi / acars-vdl2 community",
-    "sha256": "702cceae2696b48c570c97060488145cf62e97d6ad2117c4ebfbdec4838be2e4",
+    "sha256": "6b860ae60c3c2ce81da8b7371c09ceb90c13d6838732348e525a1bda94c81793",
     "redistribution": "Permitted by maintainer in forum message #7402, November 5, 2026"
   },
   "stations": {
@@ -8670,6 +8670,11 @@
       "label": "KBFM Mobile Downtown 136.100",
       "location": "Mobile AL"
     },
+    "12369a": {
+      "full_name": "VLE-NONE Valle",
+      "label": "VLE-NONE Valle 136.100",
+      "location": "Grand Canyon AZ"
+    },
     "12387a": {
       "short_name": "KMYR",
       "full_name": "Myrtle Beach Intl",
@@ -8817,6 +8822,12 @@
       "full_name": "Bordeaux Merignac France",
       "label": "LFBD Bordeaux Merignac France",
       "location": "Bordeaux"
+    },
+    "129b7a": {
+      "short_name": "LATI",
+      "full_name": "Tirana Intl Albania",
+      "label": "LATI Tirana Intl Albania 136.725",
+      "location": "Tirana"
     },
     "129c2a": {
       "short_name": "LFLS",
