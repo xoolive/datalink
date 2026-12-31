@@ -456,7 +456,7 @@ async fn decode_source(
     let raw_sample_rate = effective_src.sample_rate();
     let channels = effective_src.channels_with(auto_channels);
     let sync_threshold = options.sync_threshold.unwrap_or(3.2);
-    let demod_sample_rate = SYMBOL_RATE * 100; // 1.05 Msps, then Vdl2Channel decimates to 105 ksps.
+    let demod_sample_rate = SYMBOL_RATE * 10; // the rate Vdl2Channel works at
     let mut channelizer = Channelizer::from_absolute_frequencies(
         center_freq,
         raw_sample_rate,

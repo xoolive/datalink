@@ -556,7 +556,7 @@ impl LiveReceiver {
     }
 
     fn vdl2(bearer: Bearer, channels: Vec<u32>, center_freq: u32, raw_sample_rate: u32) -> Self {
-        let sample_rate = SYMBOL_RATE * 100;
+        let sample_rate = SYMBOL_RATE * 10;
         let channelizer = Channelizer::from_absolute_frequencies(
             center_freq,
             raw_sample_rate,
